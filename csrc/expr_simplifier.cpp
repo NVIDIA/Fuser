@@ -14,11 +14,15 @@
 #include <ir/cloner.h>
 #include <ir/iostream.h>
 #include <ir/utils.h>
+#include <kernel.h>
 #include <options.h>
 #include "base.h"
 
+#include <llvm/Support/MathExtras.h>
+
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <numeric>
@@ -2154,6 +2158,25 @@ Val* simplifyDivisibleDivMod(Val* value, const Context& context) {
   return value;
 }
 
+// Check the type of the folded constant, independently of the division's type.
+bool fitsDivisorType(int64_t value, DataType dtype, const Fusion* fusion) {
+  if (dtype == DataType::Index) {
+    // Before kernel lowering, the index type can still be either Int32 or Int.
+    dtype = fusion->isA<kir::Kernel>() ? fusion->as<kir::Kernel>()->indexType()
+                                       : DataType::Int32;
+  }
+  const auto bits = dataTypeSizeBit(dtype);
+  if (isUnsignedIntegralType(dtype)) {
+    return value >= 0 &&
+        (bits == 64 || static_cast<uint64_t>(value) < (uint64_t{1} << bits));
+  }
+  if (bits == 64) {
+    return true;
+  }
+  const auto bound = int64_t{1} << (bits - 1);
+  return -bound <= value && value < bound;
+}
+
 // Simplify div and mod by canceling common terms
 //
 // For div, use rule N): a / (b * c) = (a / b) / c to simplify division:
@@ -2186,8 +2209,25 @@ Val* cancelDivMod(Val* value, const Context& context) {
         Val* lhs_lhs = lhs_def->lhs();
         Val* lhs_rhs = lhs_def->rhs();
         if (lhs_rhs->isConst() && rhs->isConst()) {
+          auto dtype = promoteType(lhs_rhs->dtype(), rhs->dtype());
+          if (!isIntegralType(dtype)) {
+            return IrBuilder::divExpr(
+                lhs_lhs, SimplifyingIrBuilder::mulExpr(lhs_rhs, rhs));
+          }
+          int64_t product = 0;
+          if (llvm::MulOverflow(
+                  static_cast<int64_t>(lhs_rhs->value()),
+                  static_cast<int64_t>(rhs->value()),
+                  product) ||
+              !fitsDivisorType(product, dtype, value->container())) {
+            return value;
+          }
+          // Later simplification takes the absolute value of the divisor.
+          if (product == std::numeric_limits<int64_t>::min()) {
+            return value;
+          }
           return IrBuilder::divExpr(
-              lhs_lhs, SimplifyingIrBuilder::mulExpr(lhs_rhs, rhs));
+              lhs_lhs, IrBuilder::create<Val>(product, dtype));
         }
       }
     }

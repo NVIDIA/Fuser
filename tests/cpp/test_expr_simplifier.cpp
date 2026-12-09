@@ -7,6 +7,7 @@
 // clang-format on
 #include <cctype>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <random>
 #include <regex>
@@ -19,6 +20,7 @@
 
 #include "exceptions.h"
 #include "expr_simplifier.h"
+#include "kernel.h"
 #include "ops/all_ops.h"
 #include "tests/cpp/utils.h"
 #include "validator_utils.h"
@@ -684,6 +686,66 @@ TEST_F(ExprSimplifierTest, SimplifyDivisibleDivMod) {
 
 TEST_F(ExprSimplifierTest, DoubleDiv) {
   EXPECT_TRUE(isEquivalent("i0 / 2 / 3"_, "i0 / 6"_));
+}
+
+TEST_F(ExprSimplifierTest, DoubleDivRepresentableConstantProduct) {
+  auto check = [](DataType dtype, int64_t divisor) {
+    auto x = IrBuilder::create<Val>(dtype);
+    auto b = IrBuilder::create<Val>(divisor, dtype);
+    auto c = IrBuilder::create<Val>(2L, dtype);
+    auto nested = IrBuilder::divExpr(IrBuilder::divExpr(x, b), c);
+    auto combined =
+        IrBuilder::divExpr(x, IrBuilder::create<Val>(divisor * 2, dtype));
+    EXPECT_TRUE(simplifyExpr(nested)->sameAs(combined));
+  };
+
+  check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2);
+  check(DataType::Int, std::numeric_limits<int64_t>::max() / 2);
+  check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2);
+  check(DataType::Int, std::numeric_limits<int64_t>::min() / 2 + 1);
+}
+
+TEST_F(ExprSimplifierTest, DoubleDivSkipsUnsafeConstantProduct) {
+  auto check = [](DataType dtype, int64_t divisor) {
+    auto x = IrBuilder::create<Val>(dtype);
+    auto b = IrBuilder::create<Val>(divisor, dtype);
+    auto c = IrBuilder::create<Val>(2L, dtype);
+    auto nested = IrBuilder::divExpr(IrBuilder::divExpr(x, b), c);
+    EXPECT_TRUE(simplifyExpr(nested)->sameAs(nested));
+  };
+
+  check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2 + 1);
+  check(DataType::Int, std::numeric_limits<int64_t>::max() / 2 + 1);
+  check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2 - 1);
+  check(DataType::Int, std::numeric_limits<int64_t>::min() / 2 - 1);
+  // INT64_MIN fits, but taking its absolute value during further
+  // simplification would overflow.
+  check(DataType::Int, std::numeric_limits<int64_t>::min() / 2);
+}
+
+TEST_F(ExprSimplifierTest, DoubleDivConstantProductUsesPromotedType) {
+  auto x = IrBuilder::create<Val>(DataType::Int32);
+  auto b = IrBuilder::create<Val>(int64_t{1} << 30, DataType::Int32);
+  auto c = IrBuilder::create<Val>(2L, DataType::Int);
+  auto nested = IrBuilder::divExpr(IrBuilder::divExpr(x, b), c);
+  auto combined = IrBuilder::divExpr(
+      x, IrBuilder::create<Val>(int64_t{1} << 31, DataType::Int));
+  EXPECT_TRUE(simplifyExpr(nested)->sameAs(combined));
+}
+
+TEST_F(ExprSimplifierTest, DoubleDivConstantProductUsesKernelIndexType) {
+  for (auto dtype : {DataType::Int32, DataType::Int}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), dtype);
+    FusionGuard guard(&kernel);
+    auto x = IrBuilder::create<Val>(DataType::Index);
+    auto b = IrBuilder::create<Val>(int64_t{1} << 30, DataType::Index);
+    auto c = IrBuilder::create<Val>(2L, DataType::Index);
+    auto nested = IrBuilder::divExpr(IrBuilder::divExpr(x, b), c);
+    auto combined = IrBuilder::divExpr(
+        x, IrBuilder::create<Val>(int64_t{1} << 31, DataType::Index));
+    EXPECT_TRUE(simplifyExpr(nested)->sameAs(
+        dtype == DataType::Int32 ? nested : combined));
+  }
 }
 
 TEST_F(ExprSimplifierTest, SignProve) {
