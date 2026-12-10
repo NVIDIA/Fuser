@@ -1344,6 +1344,51 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulPreservesPackedSigns) {
   }
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNestedDivisors) {
+  auto* fusion = FusionGuard::getCurFusion();
+  fusion->addInput(makeSymbolicTensor(1));
+  fusion->addInput(makeSymbolicTensor(1));
+  kir::Kernel kernel(fusion, DataType::Int32);
+  FusionGuard guard(&kernel);
+  const auto size = [](Val* input) {
+    return IrBuilder::getItemExpr(
+        IrBuilder::getAttrExpr(
+            IrBuilder::metadataExpr(input->as<TensorView>()), "logical_size"),
+        PolymorphicValue(0L));
+  };
+  auto* index = IrBuilder::create<Val>(DataType::Index);
+  auto* first = size(kernel.inputs()[0]);
+  auto* second = size(kernel.inputs()[1]);
+  auto* four = IrBuilder::create<Val>(4L, DataType::Index);
+  auto* predicate = IrBuilder::ltExpr(
+      IrBuilder::divExpr(
+          IrBuilder::divExpr(index, first),
+          IrBuilder::ceilDivExpr(second, four)),
+      four);
+
+  auto* simplified = simplifyExpr(predicate);
+  ASSERT_NE(dynamic_cast<TernaryOp*>(simplified->definition()), nullptr);
+  EXPECT_EQ(simplified->toInlineString().find(" / "), std::string::npos);
+  EXPECT_FALSE(kernel.hasManaged(kRequiresExecutorShapeValidation));
+
+  constexpr int64_t min = std::numeric_limits<int32_t>::min();
+  constexpr int64_t max = std::numeric_limits<int32_t>::max();
+  for (int64_t a : {min, -2L, 2L, max}) {
+    for (int64_t b : {min, -9L, 9L, max - 4}) {
+      for (int64_t i : {min, -17L, 0L, 17L, max}) {
+        ExpressionEvaluator evaluator;
+        evaluator.bind(first, a);
+        evaluator.bind(second, b);
+        evaluator.bind(index, i);
+        EXPECT_EQ(
+            evaluator.evaluate(predicate).as<bool>(),
+            evaluator.evaluate(simplified).as<bool>())
+            << i << ", " << a << ", " << b;
+      }
+    }
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNarrowedThreshold) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
   FusionGuard guard(&kernel);

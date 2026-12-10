@@ -3050,9 +3050,9 @@ Val* signedPredicateProduct(Val* i, Val* d, Val* product) {
 // For a nested (i / d1) / d2, a single widened denominator d1 * d2 has
 // the same quotient on defined evaluations. The two Index32 factors bound
 // that denominator by 2^62 in magnitude, which also leaves room to add i.
-// A three-axis input-volume proof bounds the full predicate product, even
-// when the individual dimensions have narrowed to negative Index32 values.
-Val* narrowInputShapePredicate(
+// Bound the full predicate product across all three factors before widening.
+// Either the individual magnitudes or the checked input volume can prove it.
+Val* narrowGroupedPredicate(
     Val* numerator,
     Val* threshold,
     Val* denominator,
@@ -3079,9 +3079,14 @@ Val* narrowInputShapePredicate(
   } else {
     return nullptr;
   }
-  if (!prove::emitsSignedInteger(numerator, DataType::Int32) ||
-      !prove::isProductOfNarrowInputAxes(factors)) {
+  if (!prove::emitsSignedInteger(numerator, DataType::Int32)) {
     return nullptr;
+  }
+  if (!prove::arePartialProductsInRange(factors, context)) {
+    if (!prove::isProductOfNarrowInputAxes(factors)) {
+      return nullptr;
+    }
+    numerator->container()->manage(kRequiresExecutorShapeValidation, true);
   }
   for (auto*& factor : factors) {
     factor = IrBuilder::maybeCastExpr(DataType::Int, factor);
@@ -3093,7 +3098,6 @@ Val* narrowInputShapePredicate(
   }
   auto* product = maybeFlattenedOpOf(
       BinaryOpType::Mul, {factors[0], factors[1], factors[2]});
-  numerator->container()->manage(kRequiresExecutorShapeValidation, true);
   return signedPredicateProduct(i, d, product);
 }
 
@@ -3107,8 +3111,8 @@ Val* convertNarrowMetadataPredicate(
       !prove::emitsSignedInteger(denominator, DataType::Int32)) {
     return nullptr;
   }
-  if (auto* predicate = narrowInputShapePredicate(
-          numerator, threshold, denominator, context)) {
+  if (auto* predicate =
+          narrowGroupedPredicate(numerator, threshold, denominator, context)) {
     return predicate;
   }
   if (!prove::emitsSignedInteger(numerator, DataType::Int32)) {
