@@ -1911,10 +1911,14 @@ std::optional<ConstantBound> constantBound(
   std::optional<ConstantBound> result;
   if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
     const auto dtype = resolveIndexDtype(value->dtype(), value->container());
-    if (!upper) {
+    if (dtype == DataType::Int32) {
+      // The executor packs metadata as signed int32_t. A shape or stride
+      // that exceeds this type's range can be narrowed to a negative value.
+      result = ConstantBound{
+          upper ? std::numeric_limits<int32_t>::max()
+                : std::numeric_limits<int32_t>::min()};
+    } else if (!upper) {
       result = ConstantBound{0};
-    } else if (dtype == DataType::Int32) {
-      result = ConstantBound{std::numeric_limits<int32_t>::max()};
     } else if (dtype == DataType::Int || dtype == DataType::Index) {
       const auto max = std::numeric_limits<int64_t>::max();
       const auto limit = inputExtentUpperBound(value).value_or(max);
@@ -1970,17 +1974,16 @@ std::optional<ConstantBound> constantBound(
     const auto divisor = binary->rhs()->value().as<int64_t>();
     if (divisor > 0 &&
         (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv)) {
-      const auto lower = constantBound(binary->lhs(), false, context);
-      const auto bound =
-          upper ? constantBound(binary->lhs(), true, context) : lower;
-      if (lower && lower->value >= 0 && bound && bound->value >= lower->value) {
-        // Compute the ceiling without forming the potentially overflowing sum
+      const auto bound = constantBound(binary->lhs(), upper, context);
+      if (bound && (op == BinaryOpType::Div || bound->value >= 0)) {
+        // Division by a positive constant is monotone. The evaluator's
+        // ceiling formula agrees with mathematical ceiling at nonnegative
+        // endpoints. Avoid forming the potentially overflowing sum
         // bound + divisor - 1.
         result = ConstantBound{
             .value = bound->value / divisor +
                 (op == BinaryOpType::CeilDiv && bound->value % divisor != 0),
-            .uses_input_shape =
-                lower->uses_input_shape || bound->uses_input_shape};
+            .uses_input_shape = bound->uses_input_shape};
       }
     }
   }
@@ -2956,8 +2959,8 @@ Val* existingPredicateProduct(
       : nullptr;
 }
 
-// Prove that every partial product of the nonnegative factors fits, even
-// after reassociation. Use one for a zero factor in the bound so a zero
+// Prove that every partial product of the factors fits, even after
+// reassociation. Use one for a zero factor in the magnitude bound so a zero
 // cannot hide overflow in a partial product evaluated before it.
 Val* boundedPredicateProduct(
     Val* threshold,
@@ -2988,16 +2991,19 @@ Val* boundedPredicateProduct(
   }
   bool uses_input_shape = false;
   const bool bounded_by_factors = grouped && [&] {
-    int64_t upper_product = 1;
+    int64_t magnitude_product = 1;
     for (auto* factor : factors) {
       const auto lower = prove::constantBound(factor, false, context);
       const auto upper = prove::constantBound(factor, true, context);
-      if (!lower || !upper || lower->value < 0 || upper->value < lower->value ||
-          upper->value > std::numeric_limits<int64_t>::max() / upper_product) {
+      const auto limit =
+          std::numeric_limits<int64_t>::max() / magnitude_product;
+      if (!lower || !upper || upper->value < lower->value ||
+          lower->value < -limit || upper->value > limit) {
         return false;
       }
       uses_input_shape |= lower->uses_input_shape || upper->uses_input_shape;
-      upper_product *= std::max<int64_t>(1, upper->value);
+      // The lower bound fits in [-limit, limit], so its negation is safe.
+      magnitude_product *= std::max({int64_t{1}, -lower->value, upper->value});
     }
     return true;
   }();
