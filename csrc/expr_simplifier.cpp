@@ -1888,16 +1888,21 @@ std::optional<int64_t> inputExtentUpperBound(Val* value) {
   return std::min(max / other_extents, validated_bound.value_or(max));
 }
 
-// Find an inclusive bound from a literal or a comparison in the context.
-std::optional<int64_t> constantBound(
+struct ConstantBound {
+  int64_t value;
+  bool uses_input_shape = false;
+};
+
+// Find an inclusive bound and record whether proving it used input shape
+// facts that require executor validation.
+std::optional<ConstantBound> constantBound(
     Val* value,
     bool upper,
-    const Context& context,
-    bool* uses_input_shape = nullptr) {
+    const Context& context) {
   if (value->isConst()) {
-    return value->value().as<int64_t>();
+    return ConstantBound{value->value().as<int64_t>()};
   }
-  std::optional<int64_t> result;
+  std::optional<ConstantBound> result;
   if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
     const auto* fusion = value->container();
     auto dtype = value->dtype();
@@ -1907,15 +1912,13 @@ std::optional<int64_t> constantBound(
           : DataType::Int;
     }
     if (!upper) {
-      result = 0;
+      result = ConstantBound{0};
     } else if (dtype == DataType::Int32) {
-      result = std::numeric_limits<int32_t>::max();
+      result = ConstantBound{std::numeric_limits<int32_t>::max()};
     } else if (dtype == DataType::Int) {
       const auto max = std::numeric_limits<int64_t>::max();
-      result = inputExtentUpperBound(value).value_or(max);
-      if (uses_input_shape != nullptr && *result < max) {
-        *uses_input_shape = true;
-      }
+      const auto limit = inputExtentUpperBound(value).value_or(max);
+      result = ConstantBound{.value = limit, .uses_input_shape = limit < max};
     }
   } else if (auto* extremum = dynamic_cast<FOp*>(value->definition());
              extremum != nullptr &&
@@ -1928,14 +1931,29 @@ std::optional<int64_t> constantBound(
     // In the opposite direction every operand needs a bound.
     const bool needs_all_bounds = is_min != upper;
     for (auto* input : extremum->inputs()) {
-      const auto bound = constantBound(input, upper, context, uses_input_shape);
+      const auto bound = constantBound(input, upper, context);
       if (!bound) {
         if (needs_all_bounds) {
           result.reset();
           break;
         }
-      } else if (!result || (is_min ? *bound < *result : *bound > *result)) {
+        continue;
+      }
+      if (!result) {
         result = bound;
+        continue;
+      }
+      const bool uses_input_shape =
+          result->uses_input_shape || bound->uses_input_shape;
+      const bool tighter =
+          is_min ? bound->value < result->value : bound->value > result->value;
+      const bool same_without_shape =
+          bound->value == result->value && !bound->uses_input_shape;
+      if (tighter || same_without_shape) {
+        result = bound;
+      }
+      if (needs_all_bounds) {
+        result->uses_input_shape = uses_input_shape;
       }
     }
   } else if (auto* unary = dynamic_cast<UnaryOp*>(value->definition());
@@ -1943,7 +1961,7 @@ std::optional<int64_t> constantBound(
              value->dtype() == DataType::Int &&
              unary->in()->isIntegralScalar() &&
              !isUnsignedIntegralType(unary->in()->dtype())) {
-    result = constantBound(unary->in(), upper, context, uses_input_shape);
+    result = constantBound(unary->in(), upper, context);
   } else if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
              binary != nullptr && binary->rhs()->isConst() &&
              binary->rhs()->isIntegralScalar() &&
@@ -1953,14 +1971,16 @@ std::optional<int64_t> constantBound(
     if (divisor > 0 &&
         (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv)) {
       const auto lower = constantBound(binary->lhs(), false, context);
-      const auto bound = upper
-          ? constantBound(binary->lhs(), true, context, uses_input_shape)
-          : lower;
-      if (lower && *lower >= 0 && bound && *bound >= *lower) {
+      const auto bound =
+          upper ? constantBound(binary->lhs(), true, context) : lower;
+      if (lower && lower->value >= 0 && bound && bound->value >= lower->value) {
         // Compute the ceiling without forming the potentially overflowing sum
         // bound + divisor - 1.
-        result = *bound / divisor +
-            (op == BinaryOpType::CeilDiv && *bound % divisor != 0);
+        result = ConstantBound{
+            .value = bound->value / divisor +
+                (op == BinaryOpType::CeilDiv && bound->value % divisor != 0),
+            .uses_input_shape =
+                lower->uses_input_shape || bound->uses_input_shape};
       }
     }
   }
@@ -1981,8 +2001,9 @@ std::optional<int64_t> constantBound(
         }
         limit += upper ? -1 : 1;
       }
-      if (!result || (upper ? limit < *result : limit > *result)) {
-        result = limit;
+      if (!result || (upper ? limit < result->value : limit > result->value) ||
+          (limit == result->value && result->uses_input_shape)) {
+        result = ConstantBound{limit};
       }
     }
   };
@@ -1998,27 +2019,36 @@ bool isProductInRangeWithNonNegativeRhs(
     Val* rhs,
     const Context& context) {
   const auto dtype = promoteType(lhs->dtype(), rhs->dtype());
-  bool uses_input_shape = false;
   const auto rhs_lower = constantBound(rhs, false, context);
-  const auto rhs_upper = constantBound(rhs, true, context, &uses_input_shape);
-  if (!rhs_lower || *rhs_lower < 0 || !rhs_upper || *rhs_upper < *rhs_lower) {
+  const auto rhs_upper = constantBound(rhs, true, context);
+  if (!rhs_lower || rhs_lower->value < 0 || !rhs_upper ||
+      rhs_upper->value < rhs_lower->value) {
     return false;
   }
-  auto* multiplier = IrBuilder::create<Val>(*rhs_upper);
+  bool uses_input_shape =
+      rhs_lower->uses_input_shape || rhs_upper->uses_input_shape;
+  auto* multiplier = IrBuilder::create<Val>(rhs_upper->value);
   const bool fits = [&] {
     if (lhs->isConst()) {
       return isProductInRange(lhs, multiplier, dtype, context);
     }
     const auto lhs_lower = constantBound(lhs, false, context);
-    const auto lhs_upper = constantBound(lhs, true, context, &uses_input_shape);
-    return lhs_lower && lhs_upper &&
-        isProductInRange(
-               IrBuilder::create<Val>(*lhs_lower),
+    const auto lhs_upper = constantBound(lhs, true, context);
+    if (!lhs_lower || !lhs_upper) {
+      return false;
+    }
+    uses_input_shape |=
+        lhs_lower->uses_input_shape || lhs_upper->uses_input_shape;
+    return isProductInRange(
+               IrBuilder::create<Val>(lhs_lower->value),
                multiplier,
                dtype,
                context) &&
         isProductInRange(
-               IrBuilder::create<Val>(*lhs_upper), multiplier, dtype, context);
+               IrBuilder::create<Val>(lhs_upper->value),
+               multiplier,
+               dtype,
+               context);
   }();
   if (fits && uses_input_shape) {
     lhs->container()->manage(kRequiresExecutorShapeValidation, true);
@@ -2410,7 +2440,8 @@ bool isProductBoundedByShapeVolume(
 
   bool may_be_empty = false;
   for (const auto& [axis, extent] : enumerate(shape)) {
-    if (constantBound(extent, /*upper=*/false, context).value_or(0) > 0) {
+    const auto lower = constantBound(extent, /*upper=*/false, context);
+    if (lower && lower->value > 0) {
       continue;
     }
     if (!used_axis[axis]) {
@@ -2931,13 +2962,13 @@ Val* boundedPredicateProduct(
     int64_t upper_product = 1;
     for (auto* factor : factors) {
       const auto lower = prove::constantBound(factor, false, context);
-      const auto upper =
-          prove::constantBound(factor, true, context, &uses_input_shape);
-      if (!lower || !upper || *lower < 0 || *upper < *lower ||
-          *upper > std::numeric_limits<int64_t>::max() / upper_product) {
+      const auto upper = prove::constantBound(factor, true, context);
+      if (!lower || !upper || lower->value < 0 || upper->value < lower->value ||
+          upper->value > std::numeric_limits<int64_t>::max() / upper_product) {
         return false;
       }
-      upper_product *= std::max<int64_t>(1, *upper);
+      uses_input_shape |= lower->uses_input_shape || upper->uses_input_shape;
+      upper_product *= std::max<int64_t>(1, upper->value);
     }
     return true;
   }();
