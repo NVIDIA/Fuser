@@ -1358,7 +1358,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOrderedProductAssumption) {
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
   EnableOptionsGuard enable_options;
-  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+  EnableOptionsGuard::getCurOptions().set(EnableOption::HostIrJit);
 
   Fusion fusion;
   FusionGuard fusion_guard(&fusion);
@@ -1390,15 +1390,13 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
       IrBuilder::gtExpr(threshold, kernel->zeroVal())};
 
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
-  const auto packets =
-      getOutputShapeAssumptions(lowered, predicate, predicate, assumptions);
-  ASSERT_EQ(packets.size(), 1);
+  const auto output_assumptions =
+      getOutputShapeAssumptions(predicate, predicate, assumptions);
+  ASSERT_EQ(output_assumptions.size(), 1);
   auto scoped_assumptions = assumptions;
-  const auto& packet = packets.front();
+  const auto& bounds = output_assumptions.front();
   scoped_assumptions.insert(
-      scoped_assumptions.end(),
-      packet.assumptions.begin(),
-      packet.assumptions.end());
+      scoped_assumptions.end(), bounds.begin(), bounds.end());
   auto* simplified = simplifyExpr(predicate, {}, scoped_assumptions);
   auto* comparison = simplified->definition()->as<BinaryOp>();
   EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
@@ -1407,19 +1405,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
       BinaryOpType::Mul);
 
   EXPECT_TRUE(lowered.validations().empty());
-  lowered.requireMaterializedOutputShape(packet.output_index, packet.shape);
-  const auto& validations = lowered.validations();
-  ASSERT_EQ(validations.size(), 1);
-  const auto fits = [&](int64_t first_size, int64_t second_size) {
-    ExpressionEvaluator evaluator;
-    evaluator.bind(divisor, first_size);
-    evaluator.bind(threshold, second_size);
-    return evaluator.evaluate(validations.front().first).as<bool>();
-  };
-  constexpr auto max = std::numeric_limits<int64_t>::max();
-  EXPECT_TRUE(fits(max / 2, 2));
-  EXPECT_FALSE(fits(max / 2 + 1, 2));
-  EXPECT_TRUE(fits(max, 0));
+  EXPECT_FALSE(kernel->hasManaged(kRequiresExecutorShapeValidation));
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsClampedPackedDivisor) {

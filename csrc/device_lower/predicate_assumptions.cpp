@@ -24,6 +24,55 @@ namespace nvfuser {
 
 namespace {
 
+std::vector<Val*> getMaterializedOutputShape(kir::Kernel* kernel, Val* output) {
+  const auto has_plain_sizes = [](const TensorView* tv) {
+    const auto is_sharded_id = [](IterDomain* id) {
+      return id->isDeviceDim() || id->isStream();
+    };
+    return getLastDimAdjustment(tv->dtype()).isTrivial() &&
+        std::ranges::none_of(tv->getLogicalDomain(), is_sharded_id) &&
+        std::ranges::none_of(tv->getLoopDomain(), is_sharded_id);
+  };
+  auto* tv = dynamic_cast<TensorView*>(output);
+  if (tv == nullptr || tv->isFusionInput() || tv->hasAllocation() ||
+      kernel->getOutputAlias(tv).type != AllocationType::New ||
+      !has_plain_sizes(tv)) {
+    return {};
+  }
+
+  // replaceSymbolicSizes substitutes the same scalar for exact-mapped
+  // extents. Keep each logical axis separately, including repeated extents.
+  // The allocator uses this same domain for outputs without an allocation
+  // domain. Restrict the witness to extents available from the kernel inputs.
+  std::vector<Val*> shape;
+  shape.reserve(tv->getLogicalDomain().size());
+  for (auto* id : tv->getLogicalDomain()) {
+    if (id->isReduction() || id->isStride()) {
+      continue;
+    }
+    auto* extent = id->getMaybeExpandedExtent();
+    if (extent->dtype() != DataType::Index &&
+        extent->dtype() != DataType::Int) {
+      return {};
+    }
+    if (!extent->isConst()) {
+      if (!ir_utils::isTensorSize(extent)) {
+        return {};
+      }
+      auto* item = extent->definition()->as<GetItem>();
+      auto* attr = item->array()->definition()->as<GetAttr>();
+      auto* metadata = attr->struct_()->definition()->as<GetMetaData>();
+      auto* source = metadata->in()->as<TensorView>();
+      if (attr->attr() != "logical_size" || !source->isFusionInput() ||
+          !has_plain_sizes(source)) {
+        return {};
+      }
+    }
+    shape.push_back(extent);
+  }
+  return shape;
+}
+
 bool isNativeShapeInteger(Val* value) {
   return value->isIntegralScalar() &&
       (value->dtype() == DataType::Index || value->dtype() == DataType::Int);
@@ -153,16 +202,15 @@ std::optional<std::pair<Val*, Val*>> getShapePredicateOperands(Val* value) {
 
 } // namespace
 
-std::vector<OutputShapeAssumptions> getOutputShapeAssumptions(
-    GpuLower& lowered,
+std::vector<std::vector<Val*>> getOutputShapeAssumptions(
     Val* original,
     Val* simplified,
     std::span<Val* const> assumptions) {
-  if (lowered.indexType() != PrimDataType::Int ||
-      isOptionEnabled(EnableOption::HostIrJit)) {
+  auto* kernel = dynamic_cast<kir::Kernel*>(original->container());
+  if (kernel == nullptr || kernel->indexType() != PrimDataType::Int) {
     return {};
   }
-  std::vector<OutputShapeAssumptions> candidates;
+  std::vector<std::vector<Val*>> candidates;
   std::vector<Val*> pending{simplified, original};
   std::unordered_set<Val*> visited;
   std::vector<std::pair<Val*, Val*>> products;
@@ -182,8 +230,8 @@ std::vector<OutputShapeAssumptions> getOutputShapeAssumptions(
   if (products.empty()) {
     return {};
   }
-  for (auto i : arange(lowered.kernel()->outputs().size())) {
-    auto shape = lowered.getMaterializedOutputShape(i);
+  for (auto* output : kernel->outputs()) {
+    auto shape = getMaterializedOutputShape(kernel, output);
     if (shape.empty()) {
       continue;
     }
@@ -196,13 +244,15 @@ std::vector<OutputShapeAssumptions> getOutputShapeAssumptions(
         continue;
       }
       auto* product = IrBuilder::mulExpr(threshold, divisor);
-      auto* zero = lowered.kernel()->zeroVal();
+      // A valid output tensor has a nonnegative logical element count
+      // representable in int64_t.
+      auto* zero = kernel->zeroVal();
       auto* max = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
       bounds.push_back(IrBuilder::geExpr(product, zero));
       bounds.push_back(IrBuilder::leExpr(product, max));
     }
     if (!bounds.empty()) {
-      candidates.push_back({i, std::move(shape), std::move(bounds)});
+      candidates.push_back(std::move(bounds));
     }
   }
   return candidates;

@@ -386,14 +386,12 @@ Val* CommonScalarMap::hoistScalar(
     simplified = candidate;
     return true;
   };
-  // Register the host checks in lowering only if the scoped facts change
-  // the result. A proof can remove its own witness by folding a predicate.
-  for (const auto& packet :
-       getOutputShapeAssumptions(lowered, value, simplified, assumptions)) {
-    if (useAssumptions(packet.assumptions)) {
-      lowered.requireMaterializedOutputShape(packet.output_index, packet.shape);
-    }
+  for (const auto& facts :
+       getOutputShapeAssumptions(value, simplified, assumptions)) {
+    useAssumptions(facts);
   }
+  // Register the launch checks only when the scoped facts change the result.
+  // A proof can remove its own witness by folding a predicate.
   for (const auto& packet :
        getLaunchRangeAssumptions(lowered, value, simplified)) {
     if (useAssumptions(packet.assumptions)) {

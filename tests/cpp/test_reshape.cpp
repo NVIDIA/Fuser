@@ -1288,13 +1288,11 @@ TEST_F(ReshapeTest, OutputVolumeRequiresPositiveOmittedAxis) {
   const std::vector<Val*> positive = {
       IrBuilder::leExpr(kernel->oneVal(), omitted)};
 
-  EXPECT_TRUE(getOutputShapeAssumptions(lowered, predicate, predicate).empty());
+  EXPECT_TRUE(getOutputShapeAssumptions(predicate, predicate).empty());
   EXPECT_TRUE(
-      getOutputShapeAssumptions(lowered, predicate, predicate, nonnegative)
-          .empty());
+      getOutputShapeAssumptions(predicate, predicate, nonnegative).empty());
   EXPECT_EQ(
-      getOutputShapeAssumptions(lowered, predicate, predicate, positive).size(),
-      1);
+      getOutputShapeAssumptions(predicate, predicate, positive).size(), 1);
 }
 
 TEST_F(ReshapeTest, ExpandFlatten) {
