@@ -1255,7 +1255,7 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
       auto* tv = kernel->inputs().at(input)->as<TensorView>();
       return IrBuilder::getItemExpr(
           IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
-          0L);
+          PolymorphicValue(0L));
     };
     EXPECT_TRUE(equality->lhs()->sameAs(raw_size(1)));
     EXPECT_TRUE(equality->rhs()->sameAs(raw_size(0)));

@@ -319,102 +319,49 @@ Val* checkLaunchExpression(
                                  : IrBuilder::ceilDivExpr(lhs, rhs);
 }
 
-void collectMulFactors(Val* value, std::vector<Val*>& factors) {
-  if (auto* mul = getBinary(value, BinaryOpType::Mul)) {
-    collectMulFactors(mul->lhs(), factors);
-    collectMulFactors(mul->rhs(), factors);
-  } else {
-    factors.push_back(value);
-  }
-}
-
-void collectDivisionPredicates(
-    Val* value,
-    std::unordered_set<Val*>& visited,
-    std::vector<std::vector<Val*>>& candidates) {
-  if (value == nullptr || value->isOneOf<TensorView, kir::TensorIndex>() ||
-      !visited.insert(value).second) {
-    return;
-  }
-  auto* definition = value->definition();
-  if (definition == nullptr) {
-    return;
-  }
-  if (auto* comparison = getBinary(value, BinaryOpType::LT)) {
-    if (auto* div = getBinary(comparison->lhs(), BinaryOpType::Div);
-        div != nullptr && isSignedScalar(div->rhs()) &&
-        isSignedScalar(comparison->rhs())) {
-      std::vector<Val*> factors;
-      collectMulFactors(comparison->rhs(), factors);
-      collectMulFactors(div->rhs(), factors);
-      candidates.push_back(std::move(factors));
+// A comparison can expose its division only after algebraic simplification.
+// Let the prover match the exact factors, including any known aliases.
+bool hasDivisionComparison(Val* original, Val* simplified) {
+  bool division = false;
+  bool comparison = false;
+  std::vector<Val*> pending{simplified, original};
+  std::unordered_set<Val*> visited;
+  while (!pending.empty()) {
+    auto* value = pending.back();
+    pending.pop_back();
+    if (!value->isScalar() || !visited.insert(value).second) {
+      continue;
     }
-  }
-  for (auto* operand : definition->inputs()) {
-    collectDivisionPredicates(operand, visited, candidates);
-  }
-}
-
-bool equivalentLaunchFactor(Val* lhs, Val* rhs) {
-  if (lhs->sameAs(rhs)) {
-    return true;
-  }
-  auto* binary = dynamic_cast<BinaryOp*>(lhs->definition());
-  if (binary == nullptr) {
-    return false;
-  }
-  const auto op = binary->getBinaryOpType();
-  auto* other = getBinary(rhs, op);
-  if (other == nullptr) {
-    return false;
-  }
-  if (op == BinaryOpType::CeilDiv) {
-    return binary->rhs()->sameAs(other->rhs()) &&
-        equivalentLaunchFactor(binary->lhs(), other->lhs());
-  }
-  if (op != BinaryOpType::Min && op != BinaryOpType::Add) {
-    return false;
-  }
-  return (binary->lhs()->sameAs(other->lhs()) &&
-          binary->rhs()->sameAs(other->rhs())) ||
-      (binary->lhs()->sameAs(other->rhs()) &&
-       binary->rhs()->sameAs(other->lhs()));
-}
-
-bool matchesFactors(std::span<Val* const> lhs, std::vector<Val*> rhs) {
-  if (lhs.size() != rhs.size()) {
-    return false;
-  }
-  for (auto* factor : lhs) {
-    const auto match = std::ranges::find_if(
-        rhs, [&](Val* other) { return equivalentLaunchFactor(factor, other); });
-    if (match == rhs.end()) {
-      return false;
+    auto* definition = value->definition();
+    if (definition == nullptr) {
+      continue;
     }
-    rhs.erase(match);
+    if (auto* binary = dynamic_cast<BinaryOp*>(definition)) {
+      const auto op = binary->getBinaryOpType();
+      division |= op == BinaryOpType::Div && isSignedScalar(value);
+      comparison |= op == BinaryOpType::LT || op == BinaryOpType::GT;
+      if (division && comparison) {
+        return true;
+      }
+    }
+    pending.insert(
+        pending.end(),
+        definition->inputs().begin(),
+        definition->inputs().end());
   }
-  return true;
+  return false;
 }
 
-void collectGroupedProducts(
-    Val* product,
-    std::span<const std::vector<Val*>> candidates,
-    bool& has_match,
-    std::vector<Val*>& products) {
+void collectGroupedProducts(Val* product, std::vector<Val*>& products) {
   auto* mul = getBinary(product, BinaryOpType::Mul);
-  if (mul == nullptr) {
+  if (mul == nullptr ||
+      (getBinary(mul->lhs(), BinaryOpType::Mul) == nullptr &&
+       getBinary(mul->rhs(), BinaryOpType::Mul) == nullptr)) {
     return;
   }
-  std::vector<Val*> factors;
-  collectMulFactors(product, factors);
-  if (factors.size() > 2) {
-    products.push_back(product);
-    has_match |= std::ranges::any_of(candidates, [&](const auto& candidate) {
-      return matchesFactors(factors, candidate);
-    });
-    collectGroupedProducts(mul->lhs(), candidates, has_match, products);
-    collectGroupedProducts(mul->rhs(), candidates, has_match, products);
-  }
+  products.push_back(product);
+  collectGroupedProducts(mul->lhs(), products);
+  collectGroupedProducts(mul->rhs(), products);
 }
 
 std::optional<int64_t> getLaunchProductLimit(Val* tile) {
@@ -432,7 +379,6 @@ std::optional<int64_t> getLaunchProductLimit(Val* tile) {
 
 void appendLaunchAssumptions(
     Val* extent,
-    std::span<const std::vector<Val*>> candidates,
     bool allow_grouped,
     std::vector<LaunchRangeAssumptions>& assumptions) {
   if (!isSignedScalar(extent)) {
@@ -441,8 +387,8 @@ void appendLaunchAssumptions(
   if (auto* maximum = getBinary(extent, BinaryOpType::Max);
       maximum != nullptr && isSignedScalar(maximum->lhs()) &&
       isSignedScalar(maximum->rhs())) {
-    appendLaunchAssumptions(maximum->lhs(), candidates, false, assumptions);
-    appendLaunchAssumptions(maximum->rhs(), candidates, false, assumptions);
+    appendLaunchAssumptions(maximum->lhs(), false, assumptions);
+    appendLaunchAssumptions(maximum->rhs(), false, assumptions);
     return;
   }
   auto* tile = getBinary(extent, BinaryOpType::CeilDiv);
@@ -457,29 +403,15 @@ void appendLaunchAssumptions(
 
   LaunchRangeAssumptions result;
   std::vector<Val*> products;
-  bool matched_grouped = false;
   if (tile != nullptr && allow_grouped) {
-    collectGroupedProducts(product, candidates, matched_grouped, products);
+    collectGroupedProducts(product, products);
   }
-  if (matched_grouped) {
+  if (!products.empty()) {
     if (checkLaunchExpression(product, result.launch_checks, *limit) ==
         nullptr) {
       return;
     }
   } else {
-    const bool matched_pair =
-        std::ranges::any_of(candidates, [&](const auto& factors) {
-          if (factors.size() != 2) {
-            return false;
-          }
-          return (mul->lhs()->sameAs(factors[0]) &&
-                  mul->rhs()->sameAs(factors[1])) ||
-              (mul->lhs()->sameAs(factors[1]) &&
-               mul->rhs()->sameAs(factors[0]));
-        });
-    if (!matched_pair) {
-      return;
-    }
     auto* lhs = boundLaunchOperand(mul->lhs());
     auto* rhs = boundLaunchOperand(mul->rhs());
     if (lhs == nullptr || rhs == nullptr ||
@@ -512,17 +444,11 @@ std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
     return {};
   }
   auto* extent = lower.info().parallelDimensionMap().getRaw(ParallelType::BIDx);
-  if (extent == nullptr) {
+  if (extent == nullptr || !hasDivisionComparison(original, simplified)) {
     return {};
   }
-  std::vector<std::vector<Val*>> candidates;
-  std::unordered_set<Val*> visited;
-  collectDivisionPredicates(original, visited, candidates);
-  collectDivisionPredicates(simplified, visited, candidates);
   std::vector<LaunchRangeAssumptions> assumptions;
-  if (!candidates.empty()) {
-    appendLaunchAssumptions(extent, candidates, true, assumptions);
-  }
+  appendLaunchAssumptions(extent, true, assumptions);
   return assumptions;
 }
 

@@ -416,7 +416,9 @@ Val* CommonScalarMap::hoistScalar(
   auto assumptions = getAssumptions(loops);
   const auto arithmetic = getDeviceArithmeticAssumptions(value);
   assumptions.insert(assumptions.end(), arithmetic.begin(), arithmetic.end());
-  const auto equalities = getLogicalSizeEqualities(value->fusion());
+  const auto equalities = lowered.hasLaunchExtentValidations()
+      ? getLogicalSizeEqualities(value->fusion())
+      : std::span<Val* const>{};
   assumptions.insert(assumptions.end(), equalities.begin(), equalities.end());
   if (!equalities.empty()) {
     value->fusion()->manage(kRequiresExecutorShapeValidation, true);
