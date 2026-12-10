@@ -3033,23 +3033,53 @@ Val* boundedPredicateProduct(
   return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
 }
 
-// The caller bounds both d * D and i + d. The latter expresses the rounding
-// correction when i and d have opposite signs without shifting d * D.
-Val* signedPredicateProduct(Val* i, Val* d, Val* product) {
+// The caller has checked the emitted signed width. On defined evaluations,
+// adding and multiplying nonnegative values preserves their sign.
+bool isNonnegativeCudaIndex(Val* value) {
+  if (value->isConstInt()) {
+    return value->value().as<int64_t>() >= 0;
+  }
+  if (const auto* named = dynamic_cast<NamedScalar*>(value)) {
+    return named->definition() == nullptr &&
+        (isMagicZero(value) || named->getParallelIndex().has_value() ||
+         named->getParallelDim().has_value());
+  }
+  auto* definition = value->definition();
+  if (const auto* flattened = dynamic_cast<FOp*>(definition)) {
+    const auto op = flattened->getOpType();
+    return (op == BinaryOpType::Add || op == BinaryOpType::Mul) &&
+        std::ranges::all_of(flattened->inputs(), isNonnegativeCudaIndex);
+  }
+  const auto* binary = dynamic_cast<BinaryOp*>(definition);
+  return binary != nullptr &&
+      (binary->getBinaryOpType() == BinaryOpType::Add ||
+       binary->getBinaryOpType() == BinaryOpType::Mul) &&
+      isNonnegativeCudaIndex(binary->lhs()) &&
+      isNonnegativeCudaIndex(binary->rhs());
+}
+
+// Reduce all four signed truncation cases to one comparison. Shift i by d
+// when the signs differ, and subtract one when i is negative to handle
+// equality. The callers bound the product and leave room for both shifts.
+Val* signedPredicateProduct(Val* numerator, Val* divisor, Val* product) {
+  auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
+  auto* d = IrBuilder::maybeCastExpr(DataType::Int, divisor);
   auto* zero = IrBuilder::create<Val>(0L);
-  auto* sum = IrBuilder::addExpr(i, d);
-  auto* positive_divisor = IrBuilder::gtExpr(d, zero);
-  auto* nonnegative_numerator = IrBuilder::geExpr(i, zero);
-  auto* when_nonnegative = IrBuilder::whereExpr(
-      positive_divisor,
-      IrBuilder::ltExpr(i, product),
-      IrBuilder::geExpr(sum, product));
-  auto* when_negative = IrBuilder::whereExpr(
-      positive_divisor,
-      IrBuilder::leExpr(sum, product),
-      IrBuilder::gtExpr(i, product));
-  return IrBuilder::whereExpr(
-      nonnegative_numerator, when_nonnegative, when_negative);
+  auto* negative_divisor = IrBuilder::ltExpr(d, zero);
+  Val* adjusted = nullptr;
+  if (isNonnegativeCudaIndex(numerator)) {
+    adjusted = IrBuilder::addExpr(i, IrBuilder::minExpr(d, zero));
+  } else {
+    auto* negative_numerator = IrBuilder::ltExpr(i, zero);
+    auto* shift = IrBuilder::whereExpr(
+        IrBuilder::neExpr(negative_numerator, negative_divisor), d, zero);
+    adjusted = IrBuilder::addExpr(
+        IrBuilder::subExpr(
+            i, IrBuilder::maybeCastExpr(DataType::Int, negative_numerator)),
+        shift);
+  }
+  return IrBuilder::neExpr(
+      IrBuilder::ltExpr(adjusted, product), negative_divisor);
 }
 
 // For a nested (i / d1) / d2, a single widened denominator d1 * d2 has
@@ -3096,14 +3126,13 @@ Val* narrowGroupedPredicate(
   for (auto*& factor : factors) {
     factor = IrBuilder::maybeCastExpr(DataType::Int, factor);
   }
-  auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
   auto* d = factors[2];
   if (inner_denominator != nullptr) {
     d = IrBuilder::mulExpr(factors[1], d);
   }
   auto* product = maybeFlattenedOpOf(
       BinaryOpType::Mul, {factors[0], factors[1], factors[2]});
-  return signedPredicateProduct(i, d, product);
+  return signedPredicateProduct(numerator, d, product);
 }
 
 // Use the actual packed signs when an operand depends on Index32 metadata.
@@ -3121,8 +3150,7 @@ Val* convertNarrowMetadataPredicate(
     // For a defined evaluation of (x % (D*d)) / d, the remainder magnitude
     // is strictly below |D*d|. The quotient magnitude is thus below |D|, so
     // the comparison with D is true exactly when D is positive. D is nonzero
-    // on these evaluations. Read the packed sign bit rather than relying on
-    // the positivity of the original logical extent.
+    // on these evaluations. Its packed sign bit selects the result.
     auto* sign_bit = IrBuilder::create<Val>(
         int64_t{1} << std::numeric_limits<int32_t>::digits);
     auto* packed_threshold = IrBuilder::maybeCastExpr(DataType::Int, threshold);
@@ -3137,8 +3165,7 @@ Val* convertNarrowMetadataPredicate(
   if (!prove::emitsSignedInteger(numerator, DataType::Int32)) {
     return nullptr;
   }
-  // Adding the widened index and divisor is safe for two signed 32-bit values.
-  auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
+  // Shifting the widened index by the divisor and one fits in signed 64-bit.
   auto* d = IrBuilder::maybeCastExpr(DataType::Int, denominator);
   Val* product = nullptr;
   if (prove::emitsSignedInteger(threshold, DataType::Int32)) {
@@ -3155,7 +3182,8 @@ Val* convertNarrowMetadataPredicate(
   } else {
     product = boundedPredicateProduct(threshold, denominator, context);
   }
-  return product == nullptr ? nullptr : signedPredicateProduct(i, d, product);
+  return product == nullptr ? nullptr
+                            : signedPredicateProduct(numerator, d, product);
 }
 
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
