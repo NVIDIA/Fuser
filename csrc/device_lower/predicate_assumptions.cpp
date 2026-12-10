@@ -379,7 +379,6 @@ std::optional<int64_t> getLaunchProductLimit(Val* tile) {
 
 void appendLaunchAssumptions(
     Val* extent,
-    bool allow_grouped,
     std::vector<LaunchRangeAssumptions>& assumptions) {
   if (!isSignedScalar(extent)) {
     return;
@@ -387,8 +386,8 @@ void appendLaunchAssumptions(
   if (auto* maximum = getBinary(extent, BinaryOpType::Max);
       maximum != nullptr && isSignedScalar(maximum->lhs()) &&
       isSignedScalar(maximum->rhs())) {
-    appendLaunchAssumptions(maximum->lhs(), false, assumptions);
-    appendLaunchAssumptions(maximum->rhs(), false, assumptions);
+    appendLaunchAssumptions(maximum->lhs(), assumptions);
+    appendLaunchAssumptions(maximum->rhs(), assumptions);
     return;
   }
   auto* tile = getBinary(extent, BinaryOpType::CeilDiv);
@@ -403,7 +402,7 @@ void appendLaunchAssumptions(
 
   LaunchRangeAssumptions result;
   std::vector<Val*> products;
-  if (tile != nullptr && allow_grouped) {
+  if (tile != nullptr) {
     collectGroupedProducts(product, products);
   }
   if (!products.empty()) {
@@ -448,7 +447,7 @@ std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
     return {};
   }
   std::vector<LaunchRangeAssumptions> assumptions;
-  appendLaunchAssumptions(extent, true, assumptions);
+  appendLaunchAssumptions(extent, assumptions);
   return assumptions;
 }
 
