@@ -24,6 +24,7 @@
 #include "disjoint_set.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
+#include "expr_simplifier.h"
 #include "fusion.h"
 #include "fusion_segmenter.h"
 #include "ir/all_nodes.h"
@@ -1243,26 +1244,34 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
   fusion.addInput(second);
   fusion.addOutput(add(first, second));
 
-  GpuLower native(&fusion, {.index_type = PrimDataType::Int});
-  auto* kernel = native.kernel();
-  {
+  const auto check = [&](PrimDataType index_type, bool checked, bool expected) {
+    GpuLower lower(&fusion, {.index_type = index_type});
+    if (checked) {
+      lower.enableLaunchExtentValidations();
+    }
+    auto* kernel = lower.run();
     FusionGuard kernel_guard(kernel);
-    const auto aliases = getLogicalSizeEqualities(kernel);
-    ASSERT_EQ(aliases.size(), 1);
-    auto* equality = aliases.front()->definition()->as<BinaryOp>();
-    EXPECT_EQ(equality->getBinaryOpType(), BinaryOpType::Eq);
     const auto raw_size = [&](size_t input) {
       auto* tv = kernel->inputs().at(input)->as<TensorView>();
       return IrBuilder::getItemExpr(
           IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
           PolymorphicValue(0L));
     };
-    EXPECT_TRUE(equality->lhs()->sameAs(raw_size(1)));
-    EXPECT_TRUE(equality->rhs()->sameAs(raw_size(0)));
-  }
+    auto* equality = IrBuilder::eqExpr(raw_size(1), raw_size(0));
+    EXPECT_EQ(
+        std::ranges::any_of(
+            kernel->axioms(),
+            [&](Val* axiom) { return axiom->sameAs(equality); }),
+        expected);
+    EXPECT_EQ(simplifyExpr(equality)->isTrue(), expected);
+    EXPECT_EQ(kernel->hasManaged(kRequiresExecutorShapeValidation), expected);
+  };
 
-  GpuLower packed(&fusion, {.index_type = PrimDataType::Int32});
-  EXPECT_TRUE(getLogicalSizeEqualities(packed.kernel()).empty());
+  check(PrimDataType::Int, /*checked=*/true, /*expected=*/true);
+  check(PrimDataType::Int, /*checked=*/false, /*expected=*/false);
+  check(PrimDataType::Int32, /*checked=*/true, /*expected=*/false);
+  EnableOptionsGuard::getCurOptions().set(EnableOption::HostIrJit);
+  check(PrimDataType::Int, /*checked=*/true, /*expected=*/false);
 }
 
 TEST_F(ReshapeTest, OutputVolumeRequiresPositiveOmittedAxis) {

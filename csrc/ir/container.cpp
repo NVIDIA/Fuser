@@ -361,6 +361,13 @@ void IrContainer::assumeNonNegative(Val* val) {
   axioms_->emplace_back(IrBuilder::geExpr(val, zeroVal()));
 }
 
+void IrContainer::assumeEqual(Val* lhs, Val* rhs) {
+  NVF_ERROR(lhs->container() == this->parent());
+  NVF_ERROR(rhs->container() == this->parent());
+  lazyInitAxioms();
+  axioms_->emplace_back(IrBuilder::eqExpr(lhs, rhs));
+}
+
 void IrContainer::removeStatementsCreatedAfter(
     int64_t prev_num_exprs,
     int64_t prev_num_vals) {

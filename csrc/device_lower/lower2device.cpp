@@ -264,6 +264,12 @@ kir::Kernel* GpuLower::run() {
   LowerGuard lower_guard(this);
   FusionInfoGuard fusion_info_guard(&info_);
 
+  // Input sizes have been replaced and the executor has enabled
+  // validation of the input bindings this kernel will use.
+  if (hasLaunchExtentValidations() && assumeLogicalSizeEqualities(fusion_)) {
+    fusion_->manage(kRequiresExecutorShapeValidation, true);
+  }
+
   // Reorder expressions for loop-nest generation respecting computeAt
   // relationships
   auto exprs_lowered = reorderExprsForComputeAt();

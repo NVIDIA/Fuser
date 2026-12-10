@@ -366,14 +366,6 @@ Val* CommonScalarMap::hoistScalar(
   auto& lowered = *GpuLower::current();
   const auto variables = getVariableInfo(value, loops);
   auto assumptions = getAssumptions(loops);
-  const auto equalities = lowered.hasLaunchExtentValidations()
-      ? getLogicalSizeEqualities(value->fusion())
-      : std::span<Val* const>{};
-  assumptions.insert(assumptions.end(), equalities.begin(), equalities.end());
-  if (!equalities.empty()) {
-    value->fusion()->manage(kRequiresExecutorShapeValidation, true);
-  }
-
   auto* simplified = simplifyExpr(value, variables, assumptions);
   const auto useAssumptions = [&](const std::vector<Val*>& facts) {
     const auto previous_size = assumptions.size();

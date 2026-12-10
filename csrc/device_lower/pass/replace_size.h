@@ -21,4 +21,8 @@ namespace nvfuser {
 // tensors to reference the runtime structure containing sizes.
 void replaceSymbolicSizes(Fusion*);
 
+// Record exact logical size equality after replacing sizes on a kernel
+// whose executor checks repeated input bindings.
+bool assumeLogicalSizeEqualities(Fusion* fusion);
+
 } // namespace nvfuser

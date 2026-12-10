@@ -5,7 +5,6 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 // clang-format on
-#include <device_lower/output_shape_assumptions.h>
 #include <device_lower/utils.h>
 #include <id_model/id_model.h>
 #include <instrumentation.h>
@@ -23,8 +22,6 @@ namespace nvfuser {
 
 namespace {
 
-constexpr auto logical_size_equalities_key = "logical_size_equalities";
-
 bool hasPlainInputSizes(const TensorView* tv) {
   return tv->isFusionInput() && !tv->isCpuScalar() && !tv->hasDeviceMesh() &&
       !isSharded(tv) &&
@@ -35,65 +32,6 @@ bool hasPlainInputSizes(const TensorView* tv) {
 
 bool bindsLogicalSize(const IterDomain* id) {
   return !id->isStride() && (!id->isBroadcast() || id->hasExpandedExtent());
-}
-
-// The checked executor binds both axes to the identical value, validating
-// repeated bindings for equality. Use only raw logical metadata for native
-// 64-bit inputs, where the value checked on the host is the value on device.
-void recordLogicalSizeEqualities(Fusion* fusion) {
-  if (!fusion->isA<kir::Kernel>() ||
-      fusion->as<kir::Kernel>()->indexType() != PrimDataType::Int ||
-      isOptionEnabled(EnableOption::HostIrJit)) {
-    return;
-  }
-  std::vector<Val*> equalities;
-  for (auto* input : fusion->inputs()) {
-    auto* tv = dynamic_cast<TensorView*>(input);
-    if (tv == nullptr || !hasPlainInputSizes(tv)) {
-      continue;
-    }
-    for (const auto& [axis, id] :
-         enumerate(TensorDomain::noReductions(tv->getLogicalDomain()))) {
-      auto* canonical = id->getMaybeExpandedExtent();
-      if (!bindsLogicalSize(id) || canonical->dtype() != DataType::Index) {
-        continue;
-      }
-      auto* item = dynamic_cast<GetItem*>(canonical->definition());
-      auto* attr = item == nullptr
-          ? nullptr
-          : dynamic_cast<GetAttr*>(item->array()->definition());
-      if (attr == nullptr || attr->attr() != "logical_size" ||
-          !item->index()->isConst()) {
-        continue;
-      }
-      auto* metadata =
-          dynamic_cast<GetMetaData*>(attr->struct_()->definition());
-      auto* source = metadata == nullptr
-          ? nullptr
-          : dynamic_cast<TensorView*>(metadata->in());
-      if (source == nullptr || !hasPlainInputSizes(source)) {
-        continue;
-      }
-      const auto source_axis = item->index()->value().as<int64_t>();
-      if (source == tv && source_axis == axis) {
-        continue;
-      }
-      const auto source_domain =
-          TensorDomain::noReductions(source->getLogicalDomain());
-      if (source_axis < 0 || source_axis >= std::ssize(source_domain) ||
-          !bindsLogicalSize(source_domain[source_axis]) ||
-          source_domain[source_axis]->getMaybeExpandedExtent() != canonical) {
-        continue;
-      }
-      auto* raw_size = IrBuilder::getItemExpr(
-          IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
-          axis);
-      equalities.push_back(IrBuilder::eqExpr(raw_size, canonical));
-    }
-  }
-  if (!equalities.empty()) {
-    fusion->manage(logical_size_equalities_key, std::move(equalities));
-  }
 }
 
 // Going to generate a map of tensor view root domain extents to reduce the
@@ -216,12 +154,62 @@ std::unordered_map<Val*, Val*> getSimplificationMap(Fusion* fusion) {
 
 } // namespace
 
-std::span<Val* const> getLogicalSizeEqualities(Fusion* fusion) {
-  if (isOptionEnabled(EnableOption::HostIrJit) ||
-      !fusion->hasManaged(logical_size_equalities_key)) {
-    return {};
+// The checked executor binds both axes to the identical value, validating
+// repeated bindings for equality. Use only raw logical metadata for native
+// 64-bit inputs, where the value checked on the host is the value on device.
+bool assumeLogicalSizeEqualities(Fusion* fusion) {
+  if (!fusion->isA<kir::Kernel>() ||
+      fusion->as<kir::Kernel>()->indexType() != PrimDataType::Int ||
+      isOptionEnabled(EnableOption::HostIrJit)) {
+    return false;
   }
-  return fusion->getManaged<std::vector<Val*>>(logical_size_equalities_key);
+  bool assumed = false;
+  for (auto* input : fusion->inputs()) {
+    auto* tv = dynamic_cast<TensorView*>(input);
+    if (tv == nullptr || !hasPlainInputSizes(tv)) {
+      continue;
+    }
+    for (const auto& [axis, id] :
+         enumerate(TensorDomain::noReductions(tv->getLogicalDomain()))) {
+      auto* canonical = id->getMaybeExpandedExtent();
+      if (!bindsLogicalSize(id) || canonical->dtype() != DataType::Index) {
+        continue;
+      }
+      auto* item = dynamic_cast<GetItem*>(canonical->definition());
+      auto* attr = item == nullptr
+          ? nullptr
+          : dynamic_cast<GetAttr*>(item->array()->definition());
+      if (attr == nullptr || attr->attr() != "logical_size" ||
+          !item->index()->isConst()) {
+        continue;
+      }
+      auto* metadata =
+          dynamic_cast<GetMetaData*>(attr->struct_()->definition());
+      auto* source = metadata == nullptr
+          ? nullptr
+          : dynamic_cast<TensorView*>(metadata->in());
+      if (source == nullptr || !hasPlainInputSizes(source)) {
+        continue;
+      }
+      const auto source_axis = item->index()->value().as<int64_t>();
+      if (source == tv && source_axis == axis) {
+        continue;
+      }
+      const auto source_domain =
+          TensorDomain::noReductions(source->getLogicalDomain());
+      if (source_axis < 0 || source_axis >= std::ssize(source_domain) ||
+          !bindsLogicalSize(source_domain[source_axis]) ||
+          source_domain[source_axis]->getMaybeExpandedExtent() != canonical) {
+        continue;
+      }
+      auto* raw_size = IrBuilder::getItemExpr(
+          IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
+          axis);
+      fusion->assumeEqual(raw_size, canonical);
+      assumed = true;
+    }
+  }
+  return assumed;
 }
 
 void replaceSymbolicSizes(Fusion* fusion) {
@@ -374,7 +362,6 @@ void replaceSymbolicSizes(Fusion* fusion) {
       fusion->registerExactMapping(first_id, get_maybe_mutated(id));
     }
   }
-  recordLogicalSizeEqualities(fusion);
 }
 
 } // namespace nvfuser

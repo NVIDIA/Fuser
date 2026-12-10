@@ -600,6 +600,10 @@ class NVF_API Fusion : public PolymorphicBase {
     ir_container()->assumeNonNegative(val);
   }
 
+  void assumeEqual(Val* lhs, Val* rhs) {
+    ir_container()->assumeEqual(lhs, rhs);
+  }
+
   // Statement removal
   void removeStatementsCreatedAfter(
       int64_t num_exprs_before,
