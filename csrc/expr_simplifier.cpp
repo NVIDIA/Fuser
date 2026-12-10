@@ -2154,7 +2154,8 @@ std::optional<ConstantBound> constantBound(
     Val* value,
     bool upper,
     const Context& context,
-    bool use_equivalent_bounds = true) {
+    bool use_equivalent_bounds = true,
+    bool use_inherited_axioms = true) {
   if (auto* literal = context.equalConstant(value); literal->isConst()) {
     return ConstantBound{literal->value().as<int64_t>()};
   }
@@ -2185,8 +2186,8 @@ std::optional<ConstantBound> constantBound(
     // In the opposite direction every operand needs a bound.
     const bool needs_all_bounds = is_min != upper;
     for (auto* input : extremum->inputs()) {
-      const auto bound =
-          constantBound(input, upper, context, use_equivalent_bounds);
+      const auto bound = constantBound(
+          input, upper, context, use_equivalent_bounds, use_inherited_axioms);
       if (!bound) {
         if (needs_all_bounds) {
           result.reset();
@@ -2216,7 +2217,12 @@ std::optional<ConstantBound> constantBound(
              value->dtype() == DataType::Int &&
              unary->in()->isIntegralScalar() &&
              !isUnsignedIntegralType(unary->in()->dtype())) {
-    result = constantBound(unary->in(), upper, context, use_equivalent_bounds);
+    result = constantBound(
+        unary->in(),
+        upper,
+        context,
+        use_equivalent_bounds,
+        use_inherited_axioms);
   } else if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
              binary != nullptr && binary->rhs()->isConst() &&
              binary->rhs()->isIntegralScalar() &&
@@ -2228,8 +2234,12 @@ std::optional<ConstantBound> constantBound(
         (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv) &&
         // A mixed-width result can narrow when scalar hoisting stores it.
         (dtype != DataType::Int32 || emitsSignedInteger(value, dtype))) {
-      result =
-          constantBound(binary->lhs(), upper, context, use_equivalent_bounds);
+      result = constantBound(
+          binary->lhs(),
+          upper,
+          context,
+          use_equivalent_bounds,
+          use_inherited_axioms);
       if (result) {
         // Division by a positive constant is monotone. For CeilDiv, bound
         // the signed implementation (x + d - 1) / d without overflowing
@@ -2272,11 +2282,14 @@ std::optional<ConstantBound> constantBound(
       }
     }
   };
+  const bool explicit_only = packed || !use_inherited_axioms;
   update(
-      packed ? context.getExplicitLessEqual() : context.getKnownLessEqual(),
+      explicit_only ? context.getExplicitLessEqual()
+                    : context.getKnownLessEqual(),
       false);
   update(
-      packed ? context.getExplicitLessThan() : context.getKnownLessThan(),
+      explicit_only ? context.getExplicitLessThan()
+                    : context.getKnownLessThan(),
       true);
   if (use_equivalent_bounds) {
     if (const auto* equivalents = context.equivalentValues(value)) {
@@ -2287,7 +2300,11 @@ std::optional<ConstantBound> constantBound(
         // An equality can relate a value to an expression using that same
         // value. Do not follow equivalence links again in the expression.
         const auto bound = constantBound(
-            context.equalityProofOperand(equivalent), upper, context, false);
+            context.equalityProofOperand(equivalent),
+            upper,
+            context,
+            /*use_equivalent_bounds=*/false,
+            use_inherited_axioms);
         if (bound &&
             (!result ||
              (upper ? bound->value < result->value
@@ -3210,7 +3227,14 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
         context.preserveError() || numerator->dtype() != product_dtype) {
       return value;
     }
-    const auto threshold_lower = prove::constantBound(rhs, false, context);
+    // A raw tensor extent can be zero outside the normal concretized path.
+    // The signed-numerator identity requires D > 0 on this device path.
+    const auto threshold_lower = prove::constantBound(
+        rhs,
+        /*upper=*/false,
+        context,
+        /*use_equivalent_bounds=*/true,
+        /*use_inherited_axioms=*/false);
     if (!threshold_lower || threshold_lower->value <= 0 ||
         !prove::isPredicateProductInRange(rhs, denominator, dtype, context)) {
       return value;

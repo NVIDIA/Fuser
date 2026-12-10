@@ -21,14 +21,17 @@
 #include <gtest/gtest.h>
 
 #include <device_lower/output_shape_assumptions.h>
+#include <device_lower/pass/replace_size.h>
 #include <device_lower/pass/scalar_hoist.h>
 #include "device_lower/lower2device.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
 #include "expr_simplifier.h"
+#include "ir/utils.h"
 #include "kernel.h"
 #include "ops/all_ops.h"
 #include "options.h"
+#include "preseg_passes/add_axioms.h"
 #include "tests/cpp/utils.h"
 #include "validator_utils.h"
 
@@ -1552,6 +1555,45 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenPackedDivisor) {
       simplifyExpr(
           predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())})
           ->sameAs(predicate));
+}
+
+TEST(ExprSimplifierCpuTest, SignedPredicateNeedsExplicitPositiveThreshold) {
+  Fusion fusion;
+  FusionGuard fusion_guard(&fusion);
+  auto* input = makeContigTensor(1);
+  fusion.addInput(input);
+  fusion.addOutput(sin(input));
+  OptimizationPass<preseg_passes::AddAxiomsPass>::runPass(&fusion);
+
+  kir::Kernel kernel(&fusion, PrimDataType::Int);
+  FusionGuard kernel_guard(&kernel);
+  replaceSymbolicSizes(&kernel);
+  auto* tensor = kernel.inputs().front()->as<TensorView>();
+  auto* extent = tensor->getLogicalDomain().front()->extent();
+  ASSERT_TRUE(ir_utils::isTensorSize(extent));
+  ASSERT_TRUE(std::ranges::any_of(kernel.axioms(), [&](Val* axiom) {
+    auto* comparison = dynamic_cast<BinaryOp*>(axiom->definition());
+    return comparison != nullptr &&
+        comparison->getBinaryOpType() == BinaryOpType::GT &&
+        comparison->lhs()->sameAs(extent) && comparison->rhs()->isZero();
+  }));
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* divisor = IrBuilder::create<Val>(2L, DataType::Index);
+  auto* cap = IrBuilder::create<Val>(100L, DataType::Index);
+  auto* threshold = IrBuilder::minExpr(extent, cap);
+  auto* original =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
+
+  ExpressionEvaluator evaluator;
+  evaluator.bind(numerator, int64_t{-1});
+  evaluator.bind(tensor, at::empty({0}, at::TensorOptions().device(at::kMeta)));
+  EXPECT_FALSE(evaluator.evaluate(original).as<bool>());
+  EXPECT_FALSE(evaluator.evaluate(simplifyExpr(original)).as<bool>());
+
+  auto* positive = IrBuilder::gtExpr(extent, kernel.zeroVal());
+  auto* simplified = simplifyExpr(original, {}, {positive});
+  EXPECT_TRUE(
+      simplified->definition()->as<BinaryOp>()->lhs()->sameAs(numerator));
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsNarrowedNegativeThreshold) {
