@@ -1347,7 +1347,7 @@ TEST_F(DynamicTransformTest, DynamicSqueezeTrivialReduction) {
   EXPECT_THAT(
       [&] { executor_cache.runFusionWithInputs({wrong_rank}); },
       ::testing::ThrowsMessage<nvfError>(
-          ::testing::HasSubstr("to be bound to a tensor of equal rank.")));
+          ::testing::HasSubstr("to be bound to a tensor of rank 3")));
 
   // A stride-zero tensor can exercise the exact volume check without allocating
   // storage for the logical shape. Its element count differs by 2^32.
