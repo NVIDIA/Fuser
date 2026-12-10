@@ -3350,6 +3350,17 @@ Val* cancelDivMod(Val* value, const Context& context) {
               !prove::isProductInRange(lhs_rhs, rhs, dtype, context)) {
             return value;
           }
+          const auto emitted_dtype =
+              prove::resolveIndexDtype(dtype, value->container());
+          // The emitted -2147483648 token has a wider positive operand of
+          // unary minus. Keep the original divisions if folding would
+          // change a signed 32-bit division's arithmetic width.
+          if ((emitted_dtype == DataType::Int32 ||
+               emitted_dtype == DataType::Index) &&
+              lhs_rhs->value().as<int64_t>() * rhs->value().as<int64_t>() ==
+                  std::numeric_limits<int32_t>::min()) {
+            return value;
+          }
           return IrBuilder::divExpr(
               lhs_lhs, SimplifyingIrBuilder::mulExpr(lhs_rhs, rhs));
         }

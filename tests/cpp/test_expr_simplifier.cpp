@@ -706,9 +706,9 @@ TEST_F(ExprSimplifierTest, DoubleDivRepresentableConstantProduct) {
 
   check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2);
   check(DataType::Int, std::numeric_limits<int64_t>::max() / 2);
-  check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2);
+  check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2 + 1);
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2 + 1);
-  check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2 + 1, -2);
+  check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2, -2);
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2 + 1, -2);
 }
 
@@ -727,6 +727,10 @@ TEST_F(ExprSimplifierTest, DoubleDivSkipsUnsafeConstantProduct) {
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2 - 1);
   check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2, -2);
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2, -2);
+  // The decimal literal for INT32_MIN would promote the kernel division.
+  check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2);
+  check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2 + 1, -2);
+  check(DataType::Index, std::numeric_limits<int32_t>::min() / 2);
   // INT64_MIN fits, but taking its absolute value during further
   // simplification would overflow.
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2);
