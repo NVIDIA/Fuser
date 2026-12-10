@@ -3061,14 +3061,24 @@ bool isNonnegativeCudaIndex(Val* value) {
 // Reduce all four signed truncation cases to one comparison. Shift i by d
 // when the signs differ, and subtract one when i is negative to handle
 // equality. The callers bound the product and leave room for both shifts.
-Val* signedPredicateProduct(Val* numerator, Val* divisor, Val* product) {
+Val* signedPredicateProduct(
+    Val* numerator,
+    Val* divisor,
+    Val* product,
+    bool product_has_correction_headroom = false) {
   auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
   auto* d = IrBuilder::maybeCastExpr(DataType::Int, divisor);
   auto* zero = IrBuilder::create<Val>(0L);
   auto* negative_divisor = IrBuilder::ltExpr(d, zero);
-  Val* adjusted = nullptr;
+  auto* adjusted = i;
   if (isNonnegativeCudaIndex(numerator)) {
-    adjusted = IrBuilder::addExpr(i, IrBuilder::minExpr(d, zero));
+    auto* correction = IrBuilder::minExpr(d, zero);
+    if (product_has_correction_headroom) {
+      // Moving the correction to the bound keeps it independent of i.
+      product = IrBuilder::subExpr(product, correction);
+    } else {
+      adjusted = IrBuilder::addExpr(i, correction);
+    }
   } else {
     auto* negative_numerator = IrBuilder::ltExpr(i, zero);
     auto* shift = IrBuilder::whereExpr(
@@ -3168,8 +3178,11 @@ Val* convertNarrowMetadataPredicate(
   // Shifting the widened index by the divisor and one fits in signed 64-bit.
   auto* d = IrBuilder::maybeCastExpr(DataType::Int, denominator);
   Val* product = nullptr;
-  if (prove::emitsSignedInteger(threshold, DataType::Int32)) {
-    // Widen before multiplying so that both signed operands fit.
+  const bool product_has_correction_headroom =
+      prove::emitsSignedInteger(threshold, DataType::Int32);
+  if (product_has_correction_headroom) {
+    // The product has magnitude at most 2^62, leaving room for a correction
+    // with magnitude at most 2^31.
     product = IrBuilder::mulExpr(
         IrBuilder::maybeCastExpr(DataType::Int, threshold), d);
   } else if (
@@ -3182,8 +3195,10 @@ Val* convertNarrowMetadataPredicate(
   } else {
     product = boundedPredicateProduct(threshold, denominator, context);
   }
-  return product == nullptr ? nullptr
-                            : signedPredicateProduct(numerator, d, product);
+  return product == nullptr
+      ? nullptr
+      : signedPredicateProduct(
+            numerator, d, product, product_has_correction_headroom);
 }
 
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
