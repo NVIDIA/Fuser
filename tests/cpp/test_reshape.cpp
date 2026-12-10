@@ -20,7 +20,7 @@
 #include "codegen.h"
 #include "device_lower/analysis/divisible_split.h"
 #include "device_lower/lower2device.h"
-#include "device_lower/output_shape_assumptions.h"
+#include "device_lower/predicate_assumptions.h"
 #include "disjoint_set.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
