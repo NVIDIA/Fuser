@@ -2146,10 +2146,8 @@ bool isProductBoundedByLaunch(Val* lhs, Val* rhs, const Context& context) {
   auto* one = IrBuilder::create<Val>(1L);
   auto* limit = IrBuilder::divExpr(
       IrBuilder::create<Val>(*max_product), IrBuilder::maxExpr(rhs_bound, one));
-  lowered->requireLaunchExtent(
-      IrBuilder::logicalOrExpr(
-          IrBuilder::eqExpr(rhs_bound, zero),
-          IrBuilder::leExpr(lhs_bound, limit)));
+  lowered->requireLaunchExtent(IrBuilder::logicalOrExpr(
+      IrBuilder::eqExpr(rhs_bound, zero), IrBuilder::leExpr(lhs_bound, limit)));
   return true;
 }
 
