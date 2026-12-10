@@ -1280,12 +1280,56 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesTensorSizeBound) {
   auto* denominator = IrBuilder::ceilDivExpr("T0.logical_size[1]"_, four);
   auto* predicate =
       IrBuilder::ltExpr(IrBuilder::divExpr(numerator, denominator), three);
-  auto* expected =
-      IrBuilder::ltExpr(numerator, IrBuilder::mulExpr(three, denominator));
+  auto* simplified = simplifyExpr(
+      predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
+  auto* select = dynamic_cast<TernaryOp*>(simplified->definition());
+  ASSERT_NE(select, nullptr);
+  EXPECT_EQ(select->getTernaryOpType(), TernaryOpType::Where);
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulPreservesPackedSigns) {
+  auto* fusion = FusionGuard::getCurFusion();
+  fusion->addInput(makeSymbolicTensor(1));
+  kir::Kernel kernel(fusion, DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* sizes = IrBuilder::getAttrExpr(
+      IrBuilder::metadataExpr(kernel.inputs().front()->as<TensorView>()),
+      "logical_size");
+  auto* divisor = IrBuilder::getItemExpr(sizes, PolymorphicValue(0L));
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), two);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(numerator, kernel.zeroVal())};
+  auto* simplified = simplifyExpr(predicate, {}, assumptions);
+  ASSERT_NE(dynamic_cast<TernaryOp*>(simplified->definition()), nullptr);
   EXPECT_TRUE(
-      simplifyExpr(
-          predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())})
-          ->sameAs(expected));
+      simplifyExpr(predicate, {}, assumptions, true)->sameAs(predicate));
+
+  constexpr int64_t wrap = int64_t{1} << 32;
+  auto* wide_two = IrBuilder::create<Val>(2L, DataType::Int);
+  auto* mixed_predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), wide_two);
+  auto* mixed_simplified = simplifyExpr(mixed_predicate, {}, assumptions);
+  ASSERT_NE(dynamic_cast<TernaryOp*>(mixed_simplified->definition()), nullptr);
+
+  for (int64_t raw_size : {2L, wrap - 2, wrap / 2}) {
+    for (int64_t index : {1L, 3L, 4L, wrap / 2 - 1}) {
+      ExpressionEvaluator evaluator;
+      evaluator.bind(
+          divisor, static_cast<int64_t>(static_cast<int32_t>(raw_size)));
+      evaluator.bind(numerator, index);
+      EXPECT_EQ(
+          evaluator.evaluate(predicate).as<bool>(),
+          evaluator.evaluate(simplified).as<bool>())
+          << index << ", " << raw_size;
+      EXPECT_EQ(
+          evaluator.evaluate(mixed_predicate).as<bool>(),
+          evaluator.evaluate(mixed_simplified).as<bool>())
+          << index << ", " << raw_size;
+    }
+  }
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNarrowedThreshold) {
@@ -1364,10 +1408,9 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsEachPartialProduct) {
       IrBuilder::ltExpr(IrBuilder::divExpr(numerator, denominator), threshold);
   auto* simplified = simplifyExpr(
       predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
-  auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
-  ASSERT_NE(comparison, nullptr);
-  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
-  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Int);
+  auto* select = dynamic_cast<TernaryOp*>(simplified->definition());
+  ASSERT_NE(select, nullptr);
+  EXPECT_EQ(select->getTernaryOpType(), TernaryOpType::Where);
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsMinMaxFactors) {
@@ -1472,6 +1515,25 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesNarrowInputShapeVolume) {
   EXPECT_TRUE(
       simplifyExpr(predicate, {}, assumptions, true)->sameAs(predicate));
 
+  auto* nested_predicate = IrBuilder::ltExpr(
+      IrBuilder::divExpr(
+          IrBuilder::divExpr(i, divisor), IrBuilder::ceilDivExpr(rows, tile)),
+      batch);
+  auto* nested_simplified = simplifyExpr(nested_predicate, {}, assumptions);
+  ASSERT_NE(dynamic_cast<TernaryOp*>(nested_simplified->definition()), nullptr);
+  EXPECT_TRUE(simplifyExpr(nested_predicate, {}, assumptions, true)
+                  ->sameAs(nested_predicate));
+
+  auto* block = NamedScalar::getParallelIndex(ParallelType::BIDx);
+  auto* block_predicate = IrBuilder::ltExpr(
+      IrBuilder::divExpr(
+          IrBuilder::divExpr(block, divisor),
+          IrBuilder::ceilDivExpr(rows, tile)),
+      batch);
+  auto* block_simplified = simplifyExpr(block_predicate);
+  ASSERT_NE(dynamic_cast<TernaryOp*>(block_simplified->definition()), nullptr);
+  EXPECT_EQ(block_simplified->toInlineString().find(" / "), std::string::npos);
+
   auto* repeated_axis = IrBuilder::ltExpr(
       IrBuilder::divExpr(i, IrBuilder::ceilDivExpr(rows, tile)), threshold);
   EXPECT_TRUE(
@@ -1491,6 +1553,11 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesNarrowInputShapeVolume) {
         evaluator.evaluate(simplified).as<bool>())
         << index << ", " << raw_batch << ", " << raw_rows << ", "
         << raw_columns;
+    EXPECT_EQ(
+        evaluator.evaluate(nested_predicate).as<bool>(),
+        evaluator.evaluate(nested_simplified).as<bool>())
+        << index << ", " << raw_batch << ", " << raw_rows << ", "
+        << raw_columns;
   };
 
   constexpr int64_t max_size = std::numeric_limits<int32_t>::max() - 32;
@@ -1498,6 +1565,8 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesNarrowInputShapeVolume) {
   for (auto index : {-21L, -18L, -7L, -3L, 0L, 2L, max_size}) {
     compare(index, 3, max_size, 33);
     compare(index, 3, 64, wrap - 64);
+    compare(index, 3, wrap - 64, 64);
+    compare(index, 3, wrap - 64, wrap - 64);
     compare(index, wrap - 3, 33, 96);
     compare(index, 0, max_size, max_size);
   }

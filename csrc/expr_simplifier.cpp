@@ -3003,45 +3003,36 @@ Val* boundedPredicateProduct(
   return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
 }
 
-// Index32 input metadata can be negative after packing a large zero-stride
-// axis. Compare using the actual signs, including the cases where truncation
-// rounds up, without changing the kernel's accepted input shapes.
-Val* narrowInputShapePredicate(
-    Val* numerator,
-    Val* threshold,
-    Val* denominator,
-    const Context& context) {
-  auto* threshold_product = toFlattenedMul(threshold->definition());
-  if (context.preserveError() || threshold_product == nullptr ||
-      threshold_product->inputs().size() != 2 ||
-      !prove::emitsSignedInteger(threshold, DataType::Int) ||
-      !prove::emitsSignedInteger(denominator, DataType::Int32)) {
-    return nullptr;
+bool hasNarrowTensorMetadata(Val* value) {
+  if (!value->isIntegralScalar()) {
+    return false;
   }
-  const auto* named = dynamic_cast<NamedScalar*>(numerator);
+  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+    return true;
+  }
+  const auto* definition = value->definition();
+  return definition != nullptr &&
+      std::ranges::any_of(definition->inputs(), hasNarrowTensorMetadata);
+}
+
+bool emitsSignedIndex32(Val* value) {
+  const auto* named = dynamic_cast<NamedScalar*>(value);
   // Codegen casts CUDA parallel index names to the kernel's signed index type.
-  const bool is_parallel_index = named != nullptr &&
-      named->definition() == nullptr && named->getParallelIndex().has_value();
-  if (!is_parallel_index &&
-      !prove::emitsSignedInteger(numerator, DataType::Int32)) {
-    return nullptr;
+  if (named != nullptr && named->definition() == nullptr &&
+      named->getParallelIndex().has_value() &&
+      value->container()->isA<kir::Kernel>()) {
+    return value->kernel()->indexType() == DataType::Int32;
   }
-  const std::array factors{
-      threshold_product->inputs()[0],
-      threshold_product->inputs()[1],
-      denominator};
-  if (!prove::isProductOfNarrowInputAxes(factors)) {
-    return nullptr;
-  }
-  auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
-  auto* d = IrBuilder::maybeCastExpr(DataType::Int, denominator);
-  auto* product =
-      maybeFlattenedOpOf(BinaryOpType::Mul, {factors[0], factors[1], d});
+  return prove::emitsSignedInteger(value, DataType::Int32);
+}
+
+// The caller bounds both d * D and i + d. The latter expresses the rounding
+// correction when i and d have opposite signs without shifting d * D.
+Val* signedPredicateProduct(Val* i, Val* d, Val* product) {
   auto* zero = IrBuilder::create<Val>(0L);
   auto* sum = IrBuilder::addExpr(i, d);
   auto* positive_divisor = IrBuilder::gtExpr(d, zero);
   auto* nonnegative_numerator = IrBuilder::geExpr(i, zero);
-  // For opposite signs, shifting i by d accounts for truncation toward zero.
   auto* when_nonnegative = IrBuilder::whereExpr(
       positive_divisor,
       IrBuilder::ltExpr(i, product),
@@ -3050,9 +3041,96 @@ Val* narrowInputShapePredicate(
       positive_divisor,
       IrBuilder::leExpr(sum, product),
       IrBuilder::gtExpr(i, product));
-  numerator->container()->manage(kRequiresExecutorShapeValidation, true);
   return IrBuilder::whereExpr(
       nonnegative_numerator, when_nonnegative, when_negative);
+}
+
+// For a nested (i / d1) / d2, a single widened denominator d1 * d2 has
+// the same quotient on defined evaluations. The two Index32 factors bound
+// that denominator by 2^62 in magnitude, which also leaves room to add i.
+// A three-axis input-volume proof bounds the full predicate product, even
+// when the individual dimensions have narrowed to negative Index32 values.
+Val* narrowInputShapePredicate(
+    Val* numerator,
+    Val* threshold,
+    Val* denominator,
+    const Context& context) {
+  auto* inner_div = toDivModOp(numerator->definition());
+  auto* threshold_product = toFlattenedMul(threshold->definition());
+  Val* inner_denominator = nullptr;
+  std::array<Val*, 3> factors;
+  if (inner_div != nullptr &&
+      inner_div->getBinaryOpType() == BinaryOpType::Div &&
+      emitsSignedIndex32(inner_div->rhs()) &&
+      isValidDenominator(inner_div->rhs(), context) &&
+      prove::emitsSignedInteger(threshold, DataType::Int32)) {
+    numerator = inner_div->lhs();
+    inner_denominator = inner_div->rhs();
+    factors = {threshold, inner_denominator, denominator};
+  } else if (
+      threshold_product != nullptr && threshold_product->inputs().size() == 2 &&
+      prove::emitsSignedInteger(threshold, DataType::Int)) {
+    factors = {
+        threshold_product->inputs()[0],
+        threshold_product->inputs()[1],
+        denominator};
+  } else {
+    return nullptr;
+  }
+  if (!emitsSignedIndex32(numerator) ||
+      !prove::isProductOfNarrowInputAxes(factors)) {
+    return nullptr;
+  }
+  for (auto*& factor : factors) {
+    factor = IrBuilder::maybeCastExpr(DataType::Int, factor);
+  }
+  auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
+  auto* d = factors[2];
+  if (inner_denominator != nullptr) {
+    d = IrBuilder::mulExpr(factors[1], d);
+  }
+  auto* product = maybeFlattenedOpOf(
+      BinaryOpType::Mul, {factors[0], factors[1], factors[2]});
+  numerator->container()->manage(kRequiresExecutorShapeValidation, true);
+  return signedPredicateProduct(i, d, product);
+}
+
+// Use the actual packed signs when an operand depends on Index32 metadata.
+Val* convertNarrowMetadataPredicate(
+    Val* numerator,
+    Val* threshold,
+    Val* denominator,
+    const Context& context) {
+  if (context.preserveError() || !isValidDenominator(denominator, context) ||
+      !emitsSignedIndex32(denominator)) {
+    return nullptr;
+  }
+  if (auto* predicate = narrowInputShapePredicate(
+          numerator, threshold, denominator, context)) {
+    return predicate;
+  }
+  if (!emitsSignedIndex32(numerator)) {
+    return nullptr;
+  }
+  // Adding the widened index and divisor is safe for two signed 32-bit values.
+  auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
+  auto* d = IrBuilder::maybeCastExpr(DataType::Int, denominator);
+  Val* product = nullptr;
+  if (prove::emitsSignedInteger(threshold, DataType::Int32)) {
+    // Widen before multiplying so that both signed operands fit.
+    product = IrBuilder::mulExpr(
+        IrBuilder::maybeCastExpr(DataType::Int, threshold), d);
+  } else if (
+      !isFlattenedAdd(threshold) && !isFlattenedMul(threshold) &&
+      !hasCheckedLaunchGrouping(
+          threshold, checkedLaunchProducts(threshold->container())) &&
+      prove::emitsSignedInteger(threshold, DataType::Int) &&
+      prove::isPredicateProductInRange(threshold, d, context)) {
+    product = IrBuilder::mulExpr(threshold, d);
+  } else {
+    product = boundedPredicateProduct(threshold, denominator, context);
+  }
+  return product == nullptr ? nullptr : signedPredicateProduct(i, d, product);
 }
 
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
@@ -3084,13 +3162,19 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
       !is_signed_integer(rhs)) {
     return value;
   }
+  if (value->container()->isA<kir::Kernel>() &&
+      value->kernel()->indexType() == DataType::Int32 &&
+      (hasNarrowTensorMetadata(numerator) ||
+       hasNarrowTensorMetadata(denominator))) {
+    if (auto* predicate = convertNarrowMetadataPredicate(
+            numerator, rhs, denominator, context)) {
+      return predicate;
+    }
+    return value;
+  }
   if (isValidDenominator(denominator, context) &&
       prove::isNonNegative(numerator, context) &&
       prove::isNonNegative(denominator, context)) {
-    if (auto* predicate =
-            narrowInputShapePredicate(numerator, rhs, denominator, context)) {
-      return predicate;
-    }
     auto* multiplier = denominator;
     auto* threshold = rhs;
     const auto* products = checkedLaunchProducts(threshold->container());
