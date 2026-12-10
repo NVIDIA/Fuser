@@ -3136,8 +3136,9 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
           (binary->getBinaryOpType() == BinaryOpType::Add ||
            binary->getBinaryOpType() == BinaryOpType::Mul);
     };
-    if (!in_kernel || dtype != DataType::Int32 || grouped ||
-        is_unflattened_group(rhs) || is_unflattened_group(denominator)) {
+    if (!in_kernel || (dtype != DataType::Int32 && dtype != DataType::Int) ||
+        grouped || is_unflattened_group(rhs) ||
+        is_unflattened_group(denominator)) {
       return value;
     }
     if (nonnegative_denominator) {
@@ -3146,8 +3147,8 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
         return value;
       }
     } else if (
-        !packed_denominator || context.preserveError() ||
-        numerator->dtype() != product_dtype) {
+        dtype != DataType::Int32 || !packed_denominator ||
+        context.preserveError() || numerator->dtype() != product_dtype) {
       return value;
     }
     const auto threshold_lower = prove::constantBound(rhs, false, context);

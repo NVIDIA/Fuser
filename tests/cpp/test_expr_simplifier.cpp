@@ -1369,16 +1369,18 @@ TEST_F(
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulWithPositiveConstantThreshold) {
-  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
-  FusionGuard guard(&kernel);
-  auto* numerator = IrBuilder::create<Val>(DataType::Index);
-  auto* divisor = IrBuilder::create<Val>(96L, DataType::Index);
-  auto* threshold = IrBuilder::create<Val>(32L, DataType::Index);
-  auto* predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
-  auto* expected = IrBuilder::ltExpr(
-      numerator, IrBuilder::create<Val>(3072L, DataType::Index));
-  EXPECT_TRUE(simplifyExpr(predicate)->sameAs(expected));
+  for (auto dtype : {DataType::Int32, DataType::Int}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), dtype);
+    FusionGuard guard(&kernel);
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    auto* divisor = IrBuilder::create<Val>(96L, DataType::Index);
+    auto* threshold = IrBuilder::create<Val>(32L, DataType::Index);
+    auto* predicate =
+        IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
+    auto* expected = IrBuilder::ltExpr(
+        numerator, IrBuilder::create<Val>(3072L, DataType::Index));
+    EXPECT_TRUE(simplifyExpr(predicate)->sameAs(expected));
+  }
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenPackedDivisor) {
