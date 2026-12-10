@@ -1777,9 +1777,39 @@ std::optional<int64_t> constantBound(
     return value->value().as<int64_t>();
   }
   std::optional<int64_t> result;
-  if (!upper &&
-      (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value))) {
-    result = 0;
+  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+    const auto* fusion = value->container();
+    auto dtype = value->dtype();
+    if (dtype == DataType::Index) {
+      dtype = fusion->isA<kir::Kernel>()
+          ? fusion->as<kir::Kernel>()->indexType()
+          : DataType::Int;
+    }
+    if (!upper) {
+      result = 0;
+    } else if (dtype == DataType::Int32) {
+      result = std::numeric_limits<int32_t>::max();
+    } else if (dtype == DataType::Int) {
+      result = std::numeric_limits<int64_t>::max();
+    }
+  } else if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+             binary != nullptr && binary->rhs()->isConst() &&
+             binary->rhs()->isIntegralScalar() &&
+             !isUnsignedIntegralType(binary->rhs()->dtype())) {
+    const auto op = binary->getBinaryOpType();
+    const auto divisor = binary->rhs()->value().as<int64_t>();
+    if (divisor > 0 &&
+        (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv)) {
+      const auto lower = constantBound(binary->lhs(), false, context);
+      const auto bound =
+          upper ? constantBound(binary->lhs(), true, context) : lower;
+      if (lower && *lower >= 0 && bound && *bound >= *lower) {
+        // Compute the ceiling without forming the potentially overflowing sum
+        // bound + divisor - 1.
+        result = *bound / divisor +
+            (op == BinaryOpType::CeilDiv && *bound % divisor != 0);
+      }
+    }
   }
   const auto update = [&](const auto& comparisons, bool strict) {
     for (const auto& [a, b] : comparisons) {
@@ -1831,6 +1861,51 @@ bool isProductInRangeWithNonNegativeRhs(
              IrBuilder::create<Val>(*lhs_lower), multiplier, dtype, context) &&
       isProductInRange(
              IrBuilder::create<Val>(*lhs_upper), multiplier, dtype, context);
+}
+
+// Check which scalar expressions codegen emits in a given signed width.
+// An inline operation can promote its operands independently of the Val dtype.
+bool emitsSignedInteger(Val* value, DataType expected) {
+  auto dtype = value->dtype();
+  if (dtype == DataType::Index && value->container()->isA<kir::Kernel>()) {
+    dtype = value->container()->as<kir::Kernel>()->indexType();
+  }
+  if (dtype != expected || value->isA<NamedScalar>()) {
+    return false;
+  }
+  if (value->isConst()) {
+    const auto literal = value->value().as<int64_t>();
+    // An integer literal's token must fit before the unary minus is applied.
+    const auto max = dtype == DataType::Int32
+        ? std::numeric_limits<int32_t>::max()
+        : std::numeric_limits<int64_t>::max();
+    return literal >= -max && literal <= max;
+  }
+  auto* definition = value->definition();
+  if (definition == nullptr || ir_utils::isTensorSize(value) ||
+      ir_utils::isTensorStride(value)) {
+    return true;
+  }
+  if (auto* unary = dynamic_cast<UnaryOp*>(definition)) {
+    return unary->getUnaryOpType() == UnaryOpType::Cast;
+  }
+  if (auto* flattened = dynamic_cast<FOp*>(definition); flattened != nullptr &&
+      (flattened->getOpType() == BinaryOpType::Add ||
+       flattened->getOpType() == BinaryOpType::Mul)) {
+    return std::ranges::all_of(flattened->inputs(), [&](Val* input) {
+      return emitsSignedInteger(input, expected);
+    });
+  }
+  if (auto* binary = dynamic_cast<BinaryOp*>(definition)) {
+    const auto op = binary->getBinaryOpType();
+    if (op == BinaryOpType::Add || op == BinaryOpType::Mul ||
+        op == BinaryOpType::Div || op == BinaryOpType::Mod ||
+        op == BinaryOpType::CeilDiv) {
+      return emitsSignedInteger(binary->lhs(), expected) &&
+          emitsSignedInteger(binary->rhs(), expected);
+    }
+  }
+  return false;
 }
 
 } // namespace prove
@@ -2196,6 +2271,50 @@ Val* eliminateTrivialPredicate(Val* value, const Context& context) {
   return value;
 }
 
+// Match (x % E) / d < D when the existing denominator E is exactly D * d.
+// A defined evaluation of the original remainder already evaluates E in the
+// same signed type. Reuse E to preserve its grouping and arithmetic width.
+Val* existingPredicateProduct(
+    Val* numerator,
+    Val* threshold,
+    Val* denominator,
+    const Context& context) {
+  auto* remainder = toDivModOp(numerator->definition());
+  if (remainder == nullptr ||
+      remainder->getBinaryOpType() != BinaryOpType::Mod ||
+      !numerator->container()->isA<kir::Kernel>()) {
+    return nullptr;
+  }
+  auto* product = remainder->rhs();
+  auto* flattened = toFlattenedMul(product->definition());
+  auto dtype = promoteType(threshold->dtype(), denominator->dtype());
+  if (dtype == DataType::Index) {
+    dtype = numerator->kernel()->indexType();
+  }
+  if (flattened == nullptr ||
+      (dtype != DataType::Int32 && dtype != DataType::Int) ||
+      !prove::emitsSignedInteger(product, dtype) ||
+      !prove::emitsSignedInteger(threshold, dtype) ||
+      !prove::emitsSignedInteger(denominator, dtype) ||
+      !prove::isNonNegative(threshold, context)) {
+    return nullptr;
+  }
+  std::vector<Val*> factors;
+  for (auto* operand : {threshold, denominator}) {
+    if (auto* mul = toFlattenedMul(operand->definition())) {
+      factors.insert(factors.end(), mul->inputs().begin(), mul->inputs().end());
+    } else {
+      factors.push_back(operand);
+    }
+  }
+  return std::ranges::is_permutation(
+             factors,
+             flattened->inputs(),
+             [](Val* a, Val* b) { return a->sameAs(b); })
+      ? product
+      : nullptr;
+}
+
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
 // i / d < D into i < d * D
 Val* convertDivToMulInPredicate(Val* value, const Context& context) {
@@ -2228,17 +2347,35 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   if (isValidDenominator(denominator, context) &&
       prove::isNonNegative(numerator, context) &&
       prove::isNonNegative(denominator, context)) {
-    if (!rhs->isOne() && !denominator->isOne()) {
-      // The bound on a compound operand does not cover intermediates formed
-      // by flattening a product or distributing multiplication over a sum.
-      if (isFlattenedMul(rhs) || isFlattenedMul(denominator) ||
-          isFlattenedAdd(rhs) || isFlattenedAdd(denominator) ||
-          !prove::isProductInRangeWithNonNegativeRhs(
-              rhs, denominator, context)) {
-        return value;
+    auto* multiplier = denominator;
+    auto* threshold = rhs;
+    Val* new_rhs = nullptr;
+    if (!threshold->isOne() && !multiplier->isOne() &&
+        (isFlattenedMul(threshold) || isFlattenedMul(multiplier) ||
+         isFlattenedAdd(threshold) || isFlattenedAdd(multiplier) ||
+         !prove::isProductInRangeWithNonNegativeRhs(
+             threshold, multiplier, context))) {
+      new_rhs =
+          existingPredicateProduct(numerator, threshold, multiplier, context);
+      if (new_rhs == nullptr) {
+        if ((threshold->isConst() && multiplier->isConst()) ||
+            !value->container()->isA<kir::Kernel>() ||
+            !prove::emitsSignedInteger(threshold, DataType::Int32) ||
+            !prove::emitsSignedInteger(multiplier, DataType::Int32)) {
+          return value;
+        }
+        // The product of two signed 32-bit values fits signed 64-bit.
+        // Cast the individual operands to preserve grouping in later passes.
+        static_assert(
+            2 * std::numeric_limits<int32_t>::digits <
+            std::numeric_limits<int64_t>::digits);
+        threshold = IrBuilder::maybeCastExpr(DataType::Int, threshold);
+        multiplier = IrBuilder::maybeCastExpr(DataType::Int, multiplier);
       }
     }
-    auto new_rhs = maybeFlattenedOpOf(BinaryOpType::Mul, {rhs, denominator});
+    if (new_rhs == nullptr) {
+      new_rhs = maybeFlattenedOpOf(BinaryOpType::Mul, {threshold, multiplier});
+    }
     auto out = IrBuilder::create<Val>(DataType::Bool);
     IrBuilder::create<BinaryOp>(BinaryOpType::LT, out, numerator, new_rhs);
     return out;

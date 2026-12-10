@@ -1211,6 +1211,65 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsGroupedFactor) {
   EXPECT_TRUE(simplifyExpr(product, {}, {"i1 >= 0"_})->sameAs(product));
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesTensorSizeBound) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* three = IrBuilder::create<Val>(3L, DataType::Index);
+  auto* four = IrBuilder::create<Val>(4L, DataType::Index);
+  auto* denominator = IrBuilder::ceilDivExpr("T0.logical_size[1]"_, four);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, denominator), three);
+  auto* expected =
+      IrBuilder::ltExpr(numerator, IrBuilder::mulExpr(three, denominator));
+  EXPECT_TRUE(
+      simplifyExpr(
+          predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())})
+          ->sameAs(expected));
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulWidensIndex32Product) {
+  for (auto dtype : {DataType::Int32, DataType::Int}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), dtype);
+    FusionGuard guard(&kernel);
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    auto* threshold = IrBuilder::create<Val>(DataType::Index);
+    auto* extent = IrBuilder::create<Val>(DataType::Index);
+    auto* two = IrBuilder::create<Val>(2L, DataType::Index);
+    auto* denominator = IrBuilder::mulExpr(extent, two);
+    auto* predicate = IrBuilder::ltExpr(
+        IrBuilder::divExpr(numerator, denominator), threshold);
+    const std::vector<Val*> assumptions = {
+        IrBuilder::geExpr(numerator, kernel.zeroVal()),
+        IrBuilder::geExpr(extent, kernel.oneVal())};
+    auto* expected = dtype == DataType::Int32
+        ? IrBuilder::ltExpr(
+              numerator,
+              IrBuilder::mulExpr(
+                  IrBuilder::maybeCastExpr(DataType::Int, threshold),
+                  IrBuilder::maybeCastExpr(DataType::Int, denominator)))
+        : predicate;
+    EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(expected));
+  }
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulReusesRemainderDenominator) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int);
+  FusionGuard guard(&kernel);
+  auto* x = IrBuilder::create<Val>(DataType::Index);
+  auto* threshold = IrBuilder::create<Val>(DataType::Index);
+  auto* divisor = IrBuilder::create<Val>(DataType::Index);
+  auto* product = IrBuilder::mulExpr(threshold, divisor);
+  auto* remainder = IrBuilder::modExpr(x, product);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(remainder, divisor), threshold);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(x, kernel.zeroVal()),
+      IrBuilder::geExpr(threshold, kernel.oneVal()),
+      IrBuilder::geExpr(divisor, kernel.oneVal())};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->isTrue());
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulConstantProductRange) {
   auto check = [](DataType dtype, int64_t threshold, bool in_range) {
     auto numerator = IrBuilder::create<Val>(dtype);
