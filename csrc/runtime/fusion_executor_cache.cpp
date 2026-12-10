@@ -414,8 +414,8 @@ FusionKernelRuntime* FusionExecutorCache::getKernelRuntimeFor(
   if (initial_info.isDynamic()) {
     // This class needs to own conc_info so it can be compared in subsequent
     // invocations.
-    auto expr_eval = executor_utils::bindInputs(args, fusion_.get());
     reshape_input_bounds = initial_info.validateReshapeInputBounds(args);
+    auto expr_eval = executor_utils::bindInputs(args, fusion_.get());
     cached_conc_info_.emplace_back(
         std::make_unique<DynamicTransformConcretizationInfo>(
             &initial_info, &expr_eval, &exact_map_));

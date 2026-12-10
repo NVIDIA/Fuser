@@ -1343,6 +1343,12 @@ TEST_F(DynamicTransformTest, DynamicSqueezeTrivialReduction) {
   EXPECT_EQ(getValidatedReshapeInputVolume(concrete_input), 36);
   EXPECT_EQ(getValidatedReshapeInputVolume(tv0), std::nullopt);
 
+  auto wrong_rank = at::empty({36}, options);
+  EXPECT_THAT(
+      [&] { executor_cache.runFusionWithInputs({wrong_rank}); },
+      ::testing::ThrowsMessage<nvfError>(
+          ::testing::HasSubstr("to be bound to a tensor of equal rank.")));
+
   // A stride-zero tensor can exercise the exact volume check without allocating
   // storage for the logical shape. Its element count differs by 2^32.
   auto invalid = at::empty({1}, options)

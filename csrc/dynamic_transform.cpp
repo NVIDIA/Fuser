@@ -473,16 +473,40 @@ DynamicTransformInitialInfo::ValidatedReshapeInputBounds
 DynamicTransformInitialInfo::validateReshapeInputBounds(
     const KernelArgumentHolder& args) const {
   ValidatedReshapeInputBounds bounds;
+  const auto& inputs = fusion_->inputs();
+  if (args.size() < std::ssize(inputs)) {
+    return bounds;
+  }
+  // Leave malformed inputs to the regular binder. Check the raw shapes
+  // before it can evaluate a derived extent.
+  const auto tensorArgument = [&](size_t index) -> const at::Tensor* {
+    const auto& argument = args[index];
+    if (!argument.is<at::Tensor>()) {
+      return nullptr;
+    }
+    const auto& tensor = argument.as<at::Tensor>();
+    auto* input = inputs[index]->as<TensorView>();
+    return tensor.defined() &&
+            tensor.dim() ==
+                std::ssize(
+                    TensorDomain::noReductions(input->getLogicalDomain()))
+        ? &tensor
+        : nullptr;
+  };
   if (!fusion_->hasManaged(flatten_extent_checks_key)) {
     fusion_->manage(flatten_extent_checks_key, flattenExtentChecks(fusion_));
   }
   for (const auto& [input_index, axis, upper_bound] :
        fusion_->getManaged<InputAxisBounds>(flatten_extent_checks_key)) {
-    const auto size = args[input_index].as<at::Tensor>().size(axis);
-    NVF_CHECK(size <= upper_bound, "Flattened extent does not fit in int64_t.");
+    const auto* tensor = tensorArgument(input_index);
+    if (tensor == nullptr) {
+      continue;
+    }
+    NVF_CHECK(
+        tensor->size(axis) <= upper_bound,
+        "Flattened extent does not fit in int64_t.");
     bounds.flatten_extents.emplace_back(input_index, axis, upper_bound);
   }
-  const auto& inputs = fusion_->inputs();
   for (const auto* output : dynamic_reshaped_tvs_) {
     auto* input = output->definition()->as<ReshapeOp>()->in()->as<TensorView>();
     const auto volume = fixedReshapeVolume(input, output);
@@ -492,7 +516,11 @@ DynamicTransformInitialInfo::validateReshapeInputBounds(
     const auto position = std::ranges::find(inputs, input);
     NVF_ERROR(position != inputs.end());
     const auto index = std::distance(inputs.begin(), position);
-    const auto sizes = args[index].as<at::Tensor>().sizes();
+    const auto* tensor = tensorArgument(index);
+    if (tensor == nullptr) {
+      continue;
+    }
+    const auto sizes = tensor->sizes();
     // Empty reshapes are handled separately during concretization.
     if (std::ranges::find(sizes, 0) != sizes.end()) {
       continue;
