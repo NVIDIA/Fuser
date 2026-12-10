@@ -1822,6 +1822,39 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenNarrowInputVolume) {
           ->sameAs(predicate));
 }
 
+TEST(ExprSimplifierCpuTest, InputShapeVolumeNeedsPositiveOmittedAxis) {
+  Fusion fusion;
+  FusionGuard fusion_guard(&fusion);
+  auto* input = makeContigTensor(3);
+  fusion.addInput(input);
+  fusion.addOutput(sin(input));
+  OptimizationPass<preseg_passes::AddAxiomsPass>::runPass(&fusion);
+
+  kir::Kernel kernel(&fusion, PrimDataType::Int);
+  FusionGuard kernel_guard(&kernel);
+  replaceSymbolicSizes(&kernel);
+  const auto& shape =
+      kernel.inputs().front()->as<TensorView>()->getLogicalDomain();
+  auto* batch = shape[0]->extent();
+  auto* rows = shape[1]->extent();
+  auto* columns = shape[2]->extent();
+  auto* index = IrBuilder::create<Val>(DataType::Index);
+  auto* zero = kernel.zeroVal();
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(index, columns), rows);
+  std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(index, zero),
+      IrBuilder::gtExpr(rows, zero),
+      IrBuilder::gtExpr(columns, zero)};
+
+  // On a shape [0, rows, columns], numel does not bound rows * columns.
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+  assumptions.push_back(IrBuilder::gtExpr(batch, zero));
+  auto* simplified = simplifyExpr(predicate, {}, assumptions);
+  EXPECT_TRUE(simplified->sameAs(
+      IrBuilder::ltExpr(index, IrBuilder::mulExpr(rows, columns))));
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(makeSymbolicTensor(4));

@@ -2607,7 +2607,10 @@ bool isProductBoundedByShapeVolume(
 
   bool may_be_empty = false;
   for (const auto& [axis, extent] : enumerate(shape)) {
-    const auto lower = constantBound(extent, /*upper=*/false, context);
+    // Inherited logical-axis axioms can describe a nonempty iteration
+    // domain even when the corresponding runtime input axis is zero.
+    const auto lower = constantBound(
+        extent, /*upper=*/false, context, {.use_inherited_axioms = false});
     if (lower && lower->value > 0) {
       continue;
     }
