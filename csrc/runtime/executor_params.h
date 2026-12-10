@@ -67,6 +67,7 @@ struct CompileParams {
 class LaunchParams {
  public:
   static constexpr int64_t UNINITIALIZED_VAL = -1;
+  static constexpr int64_t kMaxGridDimX = (int64_t{1} << 32) - 2;
 
   LaunchParams(
       int64_t gdimx = UNINITIALIZED_VAL,

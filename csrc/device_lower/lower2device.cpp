@@ -33,6 +33,7 @@
 #include <device_lower/pass/warp_reduce.h>
 #include <device_lower/utils.h>
 #include <device_lower/validation.h>
+#include <expr_evaluator.h>
 #include <expr_simplifier.h>
 #include <fusion.h>
 #include <id_model/id_model.h>
@@ -48,6 +49,8 @@ namespace nvfuser {
 
 thread_local GpuLower* active_gpu_lower = nullptr; // NOLINT
 namespace {
+
+constexpr auto kLaunchExtentValidations = "launch_extent_validations";
 
 class KIRCleaner : public OptOutDispatch {
  public:
@@ -607,6 +610,36 @@ void GpuLower::requireMaterializedOutputShape(
   // when multiplying the remaining extents would overflow.
   validations_.emplace_back(fits, message);
   fusion_->manage(kRequiresExecutorShapeValidation, true);
+}
+
+void GpuLower::enableLaunchExtentValidations() {
+  kernel()->manage(kLaunchExtentValidations, std::vector<Val*>{});
+}
+
+bool GpuLower::hasLaunchExtentValidations() const {
+  return kernel()->hasManaged(kLaunchExtentValidations);
+}
+
+void GpuLower::requireLaunchExtent(Val* condition) {
+  auto& checks =
+      kernel()->getManaged<std::vector<Val*>>(kLaunchExtentValidations);
+  if (std::ranges::none_of(
+          checks, [&](Val* check) { return condition->sameAs(check); })) {
+    checks.push_back(condition);
+    kernel()->manage(kRequiresExecutorShapeValidation, true);
+  }
+}
+
+void GpuLower::validateLaunchExtents(ExpressionEvaluator& evaluator) const {
+  if (hasLaunchExtentValidations()) {
+    for (auto* condition :
+         kernel()->getManaged<std::vector<Val*>>(kLaunchExtentValidations)) {
+      NVF_CHECK(
+          evaluator.evaluate(condition).as<bool>(),
+          "Invalid number of blocks in x direction: launch extent exceeds ",
+          LaunchParams::kMaxGridDimX);
+    }
+  }
 }
 
 void GpuLower::propagateExprInfo(const Expr* old_expr, const Expr* new_expr) {

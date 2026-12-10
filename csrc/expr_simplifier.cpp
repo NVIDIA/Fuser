@@ -2056,6 +2056,103 @@ bool emitsSignedInteger(Val* value, DataType expected) {
   return false;
 }
 
+// The executor binds input axes to their logical sizes before computing the
+// launch dimensions. Use the bound value for the exact metadata operand.
+Val* boundLaunchFactor(Val* value) {
+  if (value->isConst()) {
+    return value->value().as<int64_t>() >= 0 ? value : nullptr;
+  }
+  const auto extent = inputTensorExtent(value);
+  if (!extent) {
+    return nullptr;
+  }
+  const auto axes =
+      TensorDomain::noReductions(extent->tensor->getLogicalDomain());
+  const auto* axis = axes.at(extent->axis);
+  if (axis->isBroadcast() && !axis->hasExpandedExtent()) {
+    return nullptr;
+  }
+  auto* bound = axis->getMaybeExpandedExtent();
+  return bound->sameAs(value) ? bound : nullptr;
+}
+
+bool isLaunchProduct(Val* value, Val* lhs, Val* rhs) {
+  auto* multiply = dynamic_cast<BinaryOp*>(value->definition());
+  if (multiply == nullptr || multiply->getBinaryOpType() != BinaryOpType::Mul) {
+    return false;
+  }
+  return (multiply->lhs()->sameAs(lhs) && multiply->rhs()->sameAs(rhs)) ||
+      (multiply->lhs()->sameAs(rhs) && multiply->rhs()->sameAs(lhs));
+}
+
+// Return a product limit only when the launch is required to cover that exact
+// product, possibly divided by a constant tile size.
+std::optional<int64_t> launchProductLimit(Val* extent, Val* lhs, Val* rhs) {
+  constexpr auto max_grid = LaunchParams::kMaxGridDimX;
+  if (!extent->isIntegralScalar() || isUnsignedIntegralType(extent->dtype())) {
+    return std::nullopt;
+  }
+  if (isLaunchProduct(extent, lhs, rhs)) {
+    return max_grid;
+  }
+  auto* binary = dynamic_cast<BinaryOp*>(extent->definition());
+  if (binary == nullptr) {
+    return std::nullopt;
+  }
+  if (binary->getBinaryOpType() == BinaryOpType::Max &&
+      binary->lhs()->isIntegralScalar() && binary->rhs()->isIntegralScalar() &&
+      !isUnsignedIntegralType(binary->lhs()->dtype()) &&
+      !isUnsignedIntegralType(binary->rhs()->dtype())) {
+    auto lhs_limit = launchProductLimit(binary->lhs(), lhs, rhs);
+    return lhs_limit ? lhs_limit : launchProductLimit(binary->rhs(), lhs, rhs);
+  }
+  if (binary->getBinaryOpType() == BinaryOpType::CeilDiv &&
+      binary->rhs()->isConst() && binary->rhs()->isIntegralScalar() &&
+      !isUnsignedIntegralType(binary->rhs()->dtype()) &&
+      isLaunchProduct(binary->lhs(), lhs, rhs)) {
+    const auto tile = binary->rhs()->value().as<int64_t>();
+    // The launch evaluator computes (product + tile - 1) / tile.
+    if (tile > 0 &&
+        tile <= (std::numeric_limits<int64_t>::max() - tile) / max_grid) {
+      return max_grid * tile;
+    }
+  }
+  return std::nullopt;
+}
+
+bool isProductBoundedByLaunch(Val* lhs, Val* rhs, const Context& context) {
+  auto* lowered = context.lowered();
+  if (lowered == nullptr || !lowered->hasLaunchExtentValidations() ||
+      !emitsSignedInteger(lhs, DataType::Int) ||
+      !emitsSignedInteger(rhs, DataType::Int)) {
+    return false;
+  }
+  auto* extent =
+      lowered->info().parallelDimensionMap().getRaw(ParallelType::BIDx);
+  if (extent == nullptr) {
+    return false;
+  }
+  const auto max_product = launchProductLimit(extent, lhs, rhs);
+  if (!max_product) {
+    return false;
+  }
+  auto* lhs_bound = boundLaunchFactor(lhs);
+  auto* rhs_bound = boundLaunchFactor(rhs);
+  if (lhs_bound == nullptr || rhs_bound == nullptr ||
+      (lhs_bound->isConst() && rhs_bound->isConst())) {
+    return false;
+  }
+  auto* zero = IrBuilder::create<Val>(0L);
+  auto* one = IrBuilder::create<Val>(1L);
+  auto* limit = IrBuilder::divExpr(
+      IrBuilder::create<Val>(*max_product), IrBuilder::maxExpr(rhs_bound, one));
+  lowered->requireLaunchExtent(
+      IrBuilder::logicalOrExpr(
+          IrBuilder::eqExpr(rhs_bound, zero),
+          IrBuilder::leExpr(lhs_bound, limit)));
+  return true;
+}
+
 // On defined evaluations, a widening cast or division by a positive
 // constant does not increase the magnitude of a shape extent and keeps zero.
 Val* volumeFactorOperand(Val* factor) {
@@ -2632,7 +2729,9 @@ Val* boundedPredicateProduct(
   }();
   if (!bounded_by_factors &&
       !prove::isProductBoundedByInputShapeVolume(factors, context) &&
-      !prove::isProductBoundedByOutputShapeVolume(factors, context)) {
+      !prove::isProductBoundedByOutputShapeVolume(factors, context) &&
+      (grouped ||
+       !prove::isProductBoundedByLaunch(threshold, denominator, context))) {
     return nullptr;
   }
   if (bounded_by_factors && uses_input_shape) {

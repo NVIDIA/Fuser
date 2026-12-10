@@ -300,6 +300,12 @@ class GpuLower : public NonCopyable {
     return validations_;
   }
 
+  // The executor checks these predicates before evaluating the launch extent.
+  void enableLaunchExtentValidations();
+  bool hasLaunchExtentValidations() const;
+  void requireLaunchExtent(Val* condition);
+  void validateLaunchExtents(ExpressionEvaluator& evaluator) const;
+
   // Return the logical extents of an output whose materialized tensor can
   // attest to the product of those extents fitting in int64_t.
   std::vector<Val*> getMaterializedOutputShape(size_t output_index) const;
