@@ -1275,27 +1275,26 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
   EXPECT_TRUE(fits(max, 0));
 }
 
-static void expectSignedPredicate(Val* value) {
-  auto* comparison = dynamic_cast<BinaryOp*>(value->definition());
-  ASSERT_NE(comparison, nullptr);
-  EXPECT_EQ(comparison->getBinaryOpType(), BinaryOpType::NE);
-}
-
-TEST_F(ExprSimplifierTest, PredicateDivToMulUsesTensorSizeBound) {
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsClampedPackedDivisor) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
   FusionGuard guard(&kernel);
   auto* numerator = IrBuilder::create<Val>(DataType::Index);
   auto* three = IrBuilder::create<Val>(3L, DataType::Index);
-  auto* four = IrBuilder::create<Val>(4L, DataType::Index);
-  auto* denominator = IrBuilder::ceilDivExpr("T0.logical_size[1]"_, four);
+  auto* upper = IrBuilder::create<Val>(64L, DataType::Index);
+  auto* packed = "T0.logical_size[1]"_;
+  auto* divisor =
+      IrBuilder::maxExpr(IrBuilder::minExpr(packed, upper), kernel.oneVal());
   auto* predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, denominator), three);
-  auto* simplified = simplifyExpr(
-      predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
-  expectSignedPredicate(simplified);
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), three);
+  auto* expected =
+      IrBuilder::ltExpr(numerator, IrBuilder::mulExpr(three, divisor));
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(numerator, kernel.zeroVal())};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)
+                  ->sameAs(simplifyExpr(expected, {}, assumptions)));
 }
 
-TEST_F(ExprSimplifierTest, PredicateDivToMulPreservesPackedSigns) {
+TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenPackedDivisor) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(makeSymbolicTensor(1));
   kir::Kernel kernel(fusion, DataType::Int32);
@@ -1308,145 +1307,57 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulPreservesPackedSigns) {
   auto* two = IrBuilder::create<Val>(2L, DataType::Index);
   auto* predicate =
       IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), two);
-  const std::vector<Val*> assumptions = {
-      IrBuilder::geExpr(numerator, kernel.zeroVal())};
-  auto* simplified = simplifyExpr(predicate, {}, assumptions);
-  expectSignedPredicate(simplified);
+  // Logical shape positivity does not constrain the packed sign or range.
+  kernel.assumePositive(divisor);
   EXPECT_TRUE(
-      simplifyExpr(predicate, {}, assumptions, true)->sameAs(predicate));
-
-  constexpr int64_t wrap = int64_t{1} << 32;
-  auto* wide_two = IrBuilder::create<Val>(2L, DataType::Int);
-  auto* mixed_predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), wide_two);
-  auto* mixed_simplified = simplifyExpr(mixed_predicate, {}, assumptions);
-  expectSignedPredicate(mixed_simplified);
-  auto* protected_index = IrBuilder::addExpr(numerator, kernel.magicZeroVal());
-  auto* protected_predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(protected_index, divisor), two);
-  auto* protected_simplified =
-      simplifyExpr(protected_predicate, {}, assumptions);
-  expectSignedPredicate(protected_simplified);
-
-  for (int64_t raw_size : {2L, wrap - 2, wrap / 2}) {
-    for (int64_t index : {1L, 3L, 4L, wrap / 2 - 1}) {
-      ExpressionEvaluator evaluator;
-      evaluator.bind(
-          divisor, static_cast<int64_t>(static_cast<int32_t>(raw_size)));
-      evaluator.bind(numerator, index);
-      EXPECT_EQ(
-          evaluator.evaluate(predicate).as<bool>(),
-          evaluator.evaluate(simplified).as<bool>())
-          << index << ", " << raw_size;
-      EXPECT_EQ(
-          evaluator.evaluate(mixed_predicate).as<bool>(),
-          evaluator.evaluate(mixed_simplified).as<bool>())
-          << index << ", " << raw_size;
-      evaluator.bind(kernel.magicZeroVal(), 0L);
-      EXPECT_EQ(
-          evaluator.evaluate(protected_predicate).as<bool>(),
-          evaluator.evaluate(protected_simplified).as<bool>())
-          << index << ", " << raw_size;
-    }
-  }
+      simplifyExpr(
+          predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())})
+          ->sameAs(predicate));
 }
 
-TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNestedDivisors) {
-  auto* fusion = FusionGuard::getCurFusion();
-  fusion->addInput(makeSymbolicTensor(1));
-  fusion->addInput(makeSymbolicTensor(1));
-  kir::Kernel kernel(fusion, DataType::Int32);
-  FusionGuard guard(&kernel);
-  const auto size = [](Val* input) {
-    return IrBuilder::getItemExpr(
-        IrBuilder::getAttrExpr(
-            IrBuilder::metadataExpr(input->as<TensorView>()), "logical_size"),
-        PolymorphicValue(0L));
-  };
-  auto* index = IrBuilder::create<Val>(DataType::Index);
-  auto* first = size(kernel.inputs()[0]);
-  auto* second = size(kernel.inputs()[1]);
-  // Axioms added for logical sizes may survive after replacing their
-  // operands with the packed Index32 metadata.
-  kernel.assumePositive(first);
-  kernel.assumePositive(second);
-  auto* four = IrBuilder::create<Val>(4L, DataType::Index);
-  auto* predicate = IrBuilder::ltExpr(
-      IrBuilder::divExpr(
-          IrBuilder::divExpr(index, first),
-          IrBuilder::ceilDivExpr(second, four)),
-      four);
-
-  auto* simplified = simplifyExpr(predicate);
-  expectSignedPredicate(simplified);
-  EXPECT_EQ(simplified->toInlineString().find(" / "), std::string::npos);
-  EXPECT_FALSE(kernel.hasManaged(kRequiresExecutorShapeValidation));
-
-  constexpr int64_t min = std::numeric_limits<int32_t>::min();
-  constexpr int64_t max = std::numeric_limits<int32_t>::max();
-  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
-  auto* overflow = IrBuilder::ltExpr(
-      IrBuilder::divExpr(IrBuilder::divExpr(index, first), second), two);
-  auto* bounded = simplifyExpr(overflow);
-  // Two packed INT32_MIN divisors would make the full product 2^63.
-  EXPECT_NE(bounded->toInlineString().find(" / "), std::string::npos);
-  for (int64_t a : {min, -2L, 2L, max}) {
-    for (int64_t b : {min, -9L, 9L, max - 4}) {
-      for (int64_t i : {min, -17L, 0L, 17L, max}) {
-        ExpressionEvaluator evaluator;
-        evaluator.bind(first, a);
-        evaluator.bind(second, b);
-        evaluator.bind(index, i);
-        EXPECT_EQ(
-            evaluator.evaluate(predicate).as<bool>(),
-            evaluator.evaluate(simplified).as<bool>())
-            << i << ", " << a << ", " << b;
-      }
-    }
-  }
-}
-
-TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNarrowedThreshold) {
+TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsNarrowedNegativeThreshold) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
   FusionGuard guard(&kernel);
   auto* numerator = IrBuilder::create<Val>(DataType::Index);
   auto* three = IrBuilder::create<Val>(3L, DataType::Index);
-  // An input extent may be negative after packing as Index32. A small
-  // upper bound for min does not bound that negative endpoint.
   auto* nine = IrBuilder::create<Val>(9L, DataType::Index);
+  // The min bounds the positive endpoint, but a packed negative extent
+  // can make the new product fall below INT32_MIN.
   auto* threshold = IrBuilder::minExpr("T0.logical_size[1]"_, nine);
   auto* predicate =
       IrBuilder::ltExpr(IrBuilder::divExpr(numerator, three), threshold);
-  auto* simplified = simplifyExpr(
-      predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
-  auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
-  ASSERT_NE(comparison, nullptr);
-  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
-  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Int);
+  EXPECT_TRUE(
+      simplifyExpr(
+          predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())})
+          ->sameAs(predicate));
 }
 
-TEST_F(ExprSimplifierTest, PredicateDivToMulWidensIndex32Product) {
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOriginalKernelIndexWidth) {
   for (auto dtype : {DataType::Int32, DataType::Int}) {
     kir::Kernel kernel(FusionGuard::getCurFusion(), dtype);
     FusionGuard guard(&kernel);
     auto* numerator = IrBuilder::create<Val>(DataType::Index);
     auto* threshold = IrBuilder::create<Val>(DataType::Index);
-    auto* extent = IrBuilder::create<Val>(DataType::Index);
     auto* two = IrBuilder::create<Val>(2L, DataType::Index);
-    auto* denominator = IrBuilder::mulExpr(extent, two);
-    auto* predicate = IrBuilder::ltExpr(
-        IrBuilder::divExpr(numerator, denominator), threshold);
-    const std::vector<Val*> assumptions = {
+    auto* predicate =
+        IrBuilder::ltExpr(IrBuilder::divExpr(numerator, two), threshold);
+    const auto max = dtype == DataType::Int32
+        ? int64_t{std::numeric_limits<int32_t>::max()}
+        : std::numeric_limits<int64_t>::max();
+    std::vector<Val*> assumptions = {
         IrBuilder::geExpr(numerator, kernel.zeroVal()),
-        IrBuilder::geExpr(extent, kernel.oneVal())};
-    auto* expected = dtype == DataType::Int32
-        ? IrBuilder::ltExpr(
-              numerator,
-              IrBuilder::mulExpr(
-                  IrBuilder::maybeCastExpr(DataType::Int, threshold),
-                  IrBuilder::maybeCastExpr(DataType::Int, denominator)))
-        : predicate;
-    EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(expected));
+        IrBuilder::geExpr(threshold, kernel.zeroVal()),
+        IrBuilder::leExpr(threshold, IrBuilder::create<Val>(max / 2))};
+    auto* expected =
+        IrBuilder::ltExpr(numerator, IrBuilder::mulExpr(threshold, two));
+    auto* simplified = simplifyExpr(predicate, {}, assumptions);
+    EXPECT_TRUE(simplified->sameAs(simplifyExpr(expected, {}, assumptions)));
+    EXPECT_EQ(
+        simplified->definition()->as<BinaryOp>()->rhs()->dtype(),
+        DataType::Index);
+    assumptions.back() =
+        IrBuilder::leExpr(threshold, IrBuilder::create<Val>(max / 2 + 1));
+    EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
   }
 }
 
@@ -1501,22 +1412,44 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesPackedRemainderThresholdSign) {
   }
 }
 
-TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsEachPartialProduct) {
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsEachIndex32PartialProduct) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
   FusionGuard guard(&kernel);
   auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* first = IrBuilder::create<Val>(DataType::Index);
+  auto* second = IrBuilder::create<Val>(DataType::Index);
   auto* four = IrBuilder::create<Val>(4L, DataType::Index);
-  auto* size = "T0.logical_size[0]"_;
-  auto* denominator = "T1.logical_size[0]"_;
-  auto* threshold = IrBuilder::mulExpr(
-      four,
-      IrBuilder::maybeCastExpr(
-          DataType::Int, IrBuilder::ceilDivExpr(size, four)));
+  auto* divisor = IrBuilder::mulExpr(first, four);
   auto* predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, denominator), threshold);
-  auto* simplified = simplifyExpr(
-      predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
-  expectSignedPredicate(simplified);
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), second);
+  const auto max_first = std::numeric_limits<int32_t>::max() / 16;
+  std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(numerator, kernel.zeroVal()),
+      IrBuilder::geExpr(first, kernel.oneVal()),
+      IrBuilder::geExpr(second, kernel.oneVal()),
+      IrBuilder::leExpr(second, four),
+      IrBuilder::leExpr(first, IrBuilder::create<Val>(max_first))};
+  auto* simplified = simplifyExpr(predicate, {}, assumptions);
+  auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_EQ(comparison->getBinaryOpType(), BinaryOpType::LT);
+  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+  auto* product = dynamic_cast<BinaryOp*>(comparison->rhs()->definition());
+  ASSERT_NE(product, nullptr);
+  EXPECT_EQ(product->getBinaryOpType(), BinaryOpType::Mul);
+  for (int64_t index : {int64_t{16} * max_first - 1, int64_t{16} * max_first}) {
+    ExpressionEvaluator evaluator;
+    evaluator.bind(numerator, index);
+    evaluator.bind(first, max_first);
+    evaluator.bind(second, 4);
+    EXPECT_EQ(
+        evaluator.evaluate(predicate).as<bool>(),
+        evaluator.evaluate(simplified).as<bool>());
+  }
+  assumptions.back() =
+      IrBuilder::leExpr(first, IrBuilder::create<Val>(max_first + 1));
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsMinMaxFactors) {
@@ -1589,9 +1522,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsStaticInputExtent) {
   }
 }
 
-TEST_F(ExprSimplifierTest, PredicateDivToMulUsesNarrowInputShapeVolume) {
-  EnableOptionsGuard enable_options;
-  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenNarrowInputVolume) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(makeSymbolicTensor(3));
   kir::Kernel kernel(fusion, DataType::Int32);
@@ -1604,82 +1535,16 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesNarrowInputShapeVolume) {
   auto* columns = IrBuilder::getItemExpr(sizes, PolymorphicValue(2L));
   auto* tile = IrBuilder::create<Val>(32L, DataType::Index);
   auto* i = IrBuilder::create<Val>(DataType::Index);
-  auto* threshold = IrBuilder::mulExpr(
-      IrBuilder::maybeCastExpr(DataType::Int, batch),
-      IrBuilder::maybeCastExpr(
-          DataType::Int, IrBuilder::ceilDivExpr(rows, tile)));
-  auto* divisor = IrBuilder::ceilDivExpr(columns, tile);
-  auto* predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(i, divisor), threshold);
-  const std::vector<Val*> assumptions = {
-      IrBuilder::geExpr(i, kernel.zeroVal())};
-  auto* simplified = simplifyExpr(predicate, {}, assumptions);
-  expectSignedPredicate(simplified);
-  EXPECT_TRUE(kernel.hasManaged(kRequiresExecutorShapeValidation));
-  EXPECT_TRUE(
-      simplifyExpr(predicate, {}, assumptions, true)->sameAs(predicate));
-
-  auto* nested_predicate = IrBuilder::ltExpr(
+  auto* predicate = IrBuilder::ltExpr(
       IrBuilder::divExpr(
-          IrBuilder::divExpr(i, divisor), IrBuilder::ceilDivExpr(rows, tile)),
-      batch);
-  auto* nested_simplified = simplifyExpr(nested_predicate, {}, assumptions);
-  expectSignedPredicate(nested_simplified);
-  EXPECT_TRUE(simplifyExpr(nested_predicate, {}, assumptions, true)
-                  ->sameAs(nested_predicate));
-
-  auto* block = NamedScalar::getParallelIndex(ParallelType::BIDx);
-  auto* thread = NamedScalar::getParallelIndex(ParallelType::TIDx);
-  auto* block_size = NamedScalar::getParallelDim(ParallelType::TIDx);
-  auto* cuda_index =
-      IrBuilder::addExpr(IrBuilder::mulExpr(block, block_size), thread);
-  auto* block_predicate = IrBuilder::ltExpr(
-      IrBuilder::divExpr(
-          IrBuilder::divExpr(cuda_index, divisor),
+          IrBuilder::divExpr(i, IrBuilder::ceilDivExpr(columns, tile)),
           IrBuilder::ceilDivExpr(rows, tile)),
       batch);
-  auto* block_simplified = simplifyExpr(block_predicate);
-  expectSignedPredicate(block_simplified);
-  const auto block_expression = block_simplified->toInlineString();
-  EXPECT_EQ(block_expression.find(" / "), std::string::npos);
-  EXPECT_EQ(block_expression.find("where"), std::string::npos);
-
-  auto* repeated_axis = IrBuilder::ltExpr(
-      IrBuilder::divExpr(i, IrBuilder::ceilDivExpr(rows, tile)), threshold);
+  // Even a checked signed 64-bit tensor volume cannot guarantee that
+  // the product of these three packed Index32 factors fits Index32.
   EXPECT_TRUE(
-      simplifyExpr(repeated_axis, {}, assumptions)->sameAs(repeated_axis));
-
-  const auto compare = [&](int64_t index,
-                           int64_t raw_batch,
-                           int64_t raw_rows,
-                           int64_t raw_columns) {
-    ExpressionEvaluator evaluator;
-    evaluator.bind(i, index);
-    evaluator.bind(batch, (int64_t)(int32_t)raw_batch);
-    evaluator.bind(rows, (int64_t)(int32_t)raw_rows);
-    evaluator.bind(columns, (int64_t)(int32_t)raw_columns);
-    EXPECT_EQ(
-        evaluator.evaluate(predicate).as<bool>(),
-        evaluator.evaluate(simplified).as<bool>())
-        << index << ", " << raw_batch << ", " << raw_rows << ", "
-        << raw_columns;
-    EXPECT_EQ(
-        evaluator.evaluate(nested_predicate).as<bool>(),
-        evaluator.evaluate(nested_simplified).as<bool>())
-        << index << ", " << raw_batch << ", " << raw_rows << ", "
-        << raw_columns;
-  };
-
-  constexpr int64_t max_size = std::numeric_limits<int32_t>::max() - 32;
-  constexpr int64_t wrap = int64_t{1} << 32;
-  for (auto index : {-21L, -18L, -7L, -3L, 0L, 2L, max_size}) {
-    compare(index, 3, max_size, 33);
-    compare(index, 3, 64, wrap - 64);
-    compare(index, 3, wrap - 64, 64);
-    compare(index, 3, wrap - 64, wrap - 64);
-    compare(index, wrap - 3, 33, 96);
-    compare(index, 0, max_size, max_size);
-  }
+      simplifyExpr(predicate, {}, {IrBuilder::geExpr(i, kernel.zeroVal())})
+          ->sameAs(predicate));
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
@@ -1714,7 +1579,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
   auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
   ASSERT_NE(comparison, nullptr);
   EXPECT_TRUE(comparison->lhs()->sameAs(index));
-  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Int);
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
 
   auto* repeated_axis = make_predicate(columns);
   EXPECT_TRUE(

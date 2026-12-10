@@ -23,7 +23,6 @@
 
 #include <c10/util/safe_numerics.h>
 
-#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -1841,12 +1840,10 @@ struct InputTensorExtent {
 // Recognize only the logical sizes supplied by the executor for an input
 // tensor. Allocation sizes, sharding, and packed element types can describe a
 // different shape from the one whose element count ATen checked.
-std::optional<InputTensorExtent> inputTensorExtent(
-    Val* value,
-    PrimDataType index_type = PrimDataType::Int) {
+std::optional<InputTensorExtent> inputTensorExtent(Val* value) {
   if (value->dtype() != DataType::Index ||
       !value->container()->isA<kir::Kernel>() ||
-      value->kernel()->indexType() != index_type ||
+      value->kernel()->indexType() != PrimDataType::Int ||
       isOptionEnabled(EnableOption::HostIrJit)) {
     return std::nullopt;
   }
@@ -2049,7 +2046,11 @@ std::optional<ConstantBound> constantBound(
 }
 
 // A product over two integer intervals reaches its extrema at their endpoints.
-bool isPredicateProductInRange(Val* lhs, Val* rhs, const Context& context) {
+bool isPredicateProductInRange(
+    Val* lhs,
+    Val* rhs,
+    DataType dtype,
+    const Context& context) {
   const auto lhs_lower = constantBound(lhs, false, context);
   const auto lhs_upper = constantBound(lhs, true, context);
   const auto rhs_lower = constantBound(rhs, false, context);
@@ -2059,7 +2060,6 @@ bool isPredicateProductInRange(Val* lhs, Val* rhs, const Context& context) {
     return false;
   }
 
-  const auto dtype = promoteType(lhs->dtype(), rhs->dtype());
   for (const auto& rhs_bound : {rhs_lower, rhs_upper}) {
     auto* multiplier = IrBuilder::create<Val>(rhs_bound->value);
     for (const auto& lhs_bound : {lhs_lower, lhs_upper}) {
@@ -2072,6 +2072,13 @@ bool isPredicateProductInRange(Val* lhs, Val* rhs, const Context& context) {
       }
     }
   }
+  // Folding the signed 32-bit minimum would emit a wider integer token.
+  if ((dtype == DataType::Int32 || dtype == DataType::Index) &&
+      lhs->isConst() && rhs->isConst() &&
+      lhs_lower->value * rhs_lower->value ==
+          std::numeric_limits<int32_t>::min()) {
+    return false;
+  }
   if (lhs_lower->uses_input_shape || lhs_upper->uses_input_shape ||
       rhs_lower->uses_input_shape || rhs_upper->uses_input_shape) {
     lhs->container()->manage(kRequiresExecutorShapeValidation, true);
@@ -2083,13 +2090,17 @@ bool isPredicateProductInRange(Val* lhs, Val* rhs, const Context& context) {
 // one to the magnitude so it cannot hide overflow in an earlier product.
 bool arePartialProductsInRange(
     std::span<Val* const> factors,
+    DataType dtype,
     const Context& context) {
+  const int64_t max = dtype == DataType::Int
+      ? std::numeric_limits<int64_t>::max()
+      : std::numeric_limits<int32_t>::max();
   bool uses_input_shape = false;
   int64_t magnitude_product = 1;
   for (auto* factor : factors) {
     const auto lower = constantBound(factor, false, context);
     const auto upper = constantBound(factor, true, context);
-    const auto limit = std::numeric_limits<int64_t>::max() / magnitude_product;
+    const auto limit = max / magnitude_product;
     if (!lower || !upper || upper->value < lower->value ||
         lower->value < -limit || upper->value > limit) {
       return false;
@@ -2404,10 +2415,7 @@ Val* checkedGridProduct(std::span<Val* const> factors, const Context& context) {
       return nullptr;
     }
     lowered->requireLaunchExtent(nonnegativeProductFits(lhs, rhs, grid->limit));
-    return maybeFlattenedOpOf(
-        BinaryOpType::Mul,
-        {IrBuilder::maybeCastExpr(DataType::Int, factors[0]),
-         IrBuilder::maybeCastExpr(DataType::Int, factors[1])});
+    return maybeFlattenedOpOf(BinaryOpType::Mul, {factors[0], factors[1]});
   }
   auto* product = grid->predicate_product;
   auto* kernel = lowered->kernel();
@@ -2508,9 +2516,7 @@ bool isProductBoundedByShapeVolume(
 }
 
 // Identify a single executor input whose distinct axes supply the factors.
-std::vector<Val*> getInputShape(
-    std::span<Val* const> factors,
-    PrimDataType index_type) {
+std::vector<Val*> getInputShape(std::span<Val* const> factors) {
   if (!kHasCheckedTensorNumel) {
     return {};
   }
@@ -2521,7 +2527,7 @@ std::vector<Val*> getInputShape(
     while (auto* input = volumeFactorOperand(operand)) {
       operand = input;
     }
-    const auto extent = inputTensorExtent(operand, index_type);
+    const auto extent = inputTensorExtent(operand);
     if (!extent || (tensor != nullptr && tensor != extent->tensor)) {
       return {};
     }
@@ -2547,30 +2553,13 @@ std::vector<Val*> getInputShape(
 bool isProductBoundedByInputShapeVolume(
     std::span<Val* const> factors,
     const Context& context) {
-  const auto shape = getInputShape(factors, PrimDataType::Int);
+  const auto shape = getInputShape(factors);
   if (shape.empty() ||
       !isProductBoundedByShapeVolume(factors, shape, context)) {
     return false;
   }
   factors.front()->container()->manage(kRequiresExecutorShapeValidation, true);
   return true;
-}
-
-// Products of three distinct Index32 input axes fit int64_t. Each packed
-// axis has absolute value at most its raw extent, as do its defined divisions
-// and ceiling divisions by positive constants. The checked raw volume bounds
-// the full product. Even for empty inputs every pair of signed 32-bit
-// magnitudes fits int64_t before multiplication by the zero factor.
-bool isProductOfNarrowInputAxes(std::span<Val* const> factors) {
-  constexpr size_t rank = 3;
-  return factors.size() == rank &&
-      std::ranges::all_of(
-             factors,
-             [](Val* factor) {
-               return emitsSignedInteger(factor, DataType::Int32) ||
-                   emitsSignedInteger(factor, DataType::Int);
-             }) &&
-      getInputShape(factors, PrimDataType::Int32).size() == rank;
 }
 
 bool isProductBoundedByOutputShapeVolume(
@@ -2999,7 +2988,12 @@ Val* matchingRemainderProduct(
 Val* boundedPredicateProduct(
     Val* threshold,
     Val* denominator,
+    DataType dtype,
     const Context& context) {
+  if (dtype != DataType::Int && dtype != DataType::Int32 &&
+      dtype != DataType::Index) {
+    return nullptr;
+  }
   const bool grouped = isFlattenedMul(threshold) || isFlattenedMul(denominator);
   const auto* products = checkedLaunchProducts(threshold->container());
   bool checked_group = false;
@@ -3013,192 +3007,28 @@ Val* boundedPredicateProduct(
     }
   }
   if (checked_group) {
-    return prove::checkedGridProduct(factors, context);
+    return dtype == DataType::Int ? prove::checkedGridProduct(factors, context)
+                                  : nullptr;
   }
-  if (std::ranges::any_of(factors, [](Val* factor) {
+  if (std::ranges::any_of(factors, [&](Val* factor) {
         return isFlattenedAdd(factor) || isFlattenedMul(factor) ||
-            (!prove::emitsSignedInteger(factor, DataType::Int32) &&
-             !prove::emitsSignedInteger(factor, DataType::Int));
+            !prove::emitsSignedInteger(factor, dtype);
       })) {
     return nullptr;
   }
-  if ((!grouped || !prove::arePartialProductsInRange(factors, context)) &&
-      !prove::isProductBoundedByInputShapeVolume(factors, context) &&
-      !prove::isProductBoundedByOutputShapeVolume(factors, context)) {
-    return prove::checkedGridProduct(factors, context);
+  if (grouped && prove::arePartialProductsInRange(factors, dtype, context)) {
+    return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
   }
-  for (auto*& factor : factors) {
-    factor = IrBuilder::maybeCastExpr(DataType::Int, factor);
-  }
-  return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
-}
-
-// The caller has checked the emitted signed width. On defined evaluations,
-// adding and multiplying nonnegative values preserves their sign.
-bool isNonnegativeCudaIndex(Val* value) {
-  if (value->isConstInt()) {
-    return value->value().as<int64_t>() >= 0;
-  }
-  if (const auto* named = dynamic_cast<NamedScalar*>(value)) {
-    return named->definition() == nullptr &&
-        (isMagicZero(value) || named->getParallelIndex().has_value() ||
-         named->getParallelDim().has_value());
-  }
-  auto* definition = value->definition();
-  if (const auto* flattened = dynamic_cast<FOp*>(definition)) {
-    const auto op = flattened->getOpType();
-    return (op == BinaryOpType::Add || op == BinaryOpType::Mul) &&
-        std::ranges::all_of(flattened->inputs(), isNonnegativeCudaIndex);
-  }
-  const auto* binary = dynamic_cast<BinaryOp*>(definition);
-  return binary != nullptr &&
-      (binary->getBinaryOpType() == BinaryOpType::Add ||
-       binary->getBinaryOpType() == BinaryOpType::Mul) &&
-      isNonnegativeCudaIndex(binary->lhs()) &&
-      isNonnegativeCudaIndex(binary->rhs());
-}
-
-// Reduce all four signed truncation cases to one comparison. Shift i by d
-// when the signs differ, and subtract one when i is negative to handle
-// equality. The callers bound the product and leave room for both shifts.
-Val* signedPredicateProduct(
-    Val* numerator,
-    Val* divisor,
-    Val* product,
-    bool product_has_correction_headroom = false) {
-  auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
-  auto* d = IrBuilder::maybeCastExpr(DataType::Int, divisor);
-  auto* zero = IrBuilder::create<Val>(0L);
-  auto* negative_divisor = IrBuilder::ltExpr(d, zero);
-  auto* adjusted = i;
-  if (isNonnegativeCudaIndex(numerator)) {
-    auto* correction = IrBuilder::minExpr(d, zero);
-    if (product_has_correction_headroom) {
-      // Moving the correction to the bound keeps it independent of i.
-      product = IrBuilder::subExpr(product, correction);
-    } else {
-      adjusted = IrBuilder::addExpr(i, correction);
-    }
-  } else {
-    auto* negative_numerator = IrBuilder::ltExpr(i, zero);
-    auto* shift = IrBuilder::whereExpr(
-        IrBuilder::neExpr(negative_numerator, negative_divisor), d, zero);
-    adjusted = IrBuilder::addExpr(
-        IrBuilder::subExpr(
-            i, IrBuilder::maybeCastExpr(DataType::Int, negative_numerator)),
-        shift);
-  }
-  return IrBuilder::neExpr(
-      IrBuilder::ltExpr(adjusted, product), negative_divisor);
-}
-
-// For a nested (i / d1) / d2, a single widened denominator d1 * d2 has
-// the same quotient on defined evaluations. The two Index32 factors bound
-// that denominator by 2^62 in magnitude, which also leaves room to add i.
-// Bound the full predicate product across all three factors before widening.
-// Either the individual magnitudes or the checked input volume can prove it.
-Val* narrowGroupedPredicate(
-    Val* numerator,
-    Val* threshold,
-    Val* denominator,
-    const Context& context) {
-  auto* inner_div = toDivModOp(numerator->definition());
-  auto* threshold_product = toFlattenedMul(threshold->definition());
-  Val* inner_denominator = nullptr;
-  std::array<Val*, 3> factors;
-  if (inner_div != nullptr &&
-      inner_div->getBinaryOpType() == BinaryOpType::Div &&
-      prove::emitsSignedInteger(numerator, DataType::Int32) &&
-      isValidDenominator(inner_div->rhs(), context) &&
-      prove::emitsSignedInteger(threshold, DataType::Int32)) {
-    numerator = inner_div->lhs();
-    inner_denominator = inner_div->rhs();
-    factors = {threshold, inner_denominator, denominator};
-  } else if (
-      threshold_product != nullptr && threshold_product->inputs().size() == 2 &&
-      prove::emitsSignedInteger(threshold, DataType::Int)) {
-    factors = {
-        threshold_product->inputs()[0],
-        threshold_product->inputs()[1],
-        denominator};
-  } else {
+  // The checked tensor volume and launch limits here establish an Int64
+  // bound. A narrower product needs its own proof above.
+  if (dtype != DataType::Int) {
     return nullptr;
   }
-  if (!prove::emitsSignedInteger(numerator, DataType::Int32)) {
-    return nullptr;
+  if (prove::isProductBoundedByInputShapeVolume(factors, context) ||
+      prove::isProductBoundedByOutputShapeVolume(factors, context)) {
+    return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
   }
-  if (!prove::arePartialProductsInRange(factors, context)) {
-    if (!prove::isProductOfNarrowInputAxes(factors)) {
-      return nullptr;
-    }
-    numerator->container()->manage(kRequiresExecutorShapeValidation, true);
-  }
-  for (auto*& factor : factors) {
-    factor = IrBuilder::maybeCastExpr(DataType::Int, factor);
-  }
-  auto* d = factors[2];
-  if (inner_denominator != nullptr) {
-    d = IrBuilder::mulExpr(factors[1], d);
-  }
-  auto* product = maybeFlattenedOpOf(
-      BinaryOpType::Mul, {factors[0], factors[1], factors[2]});
-  return signedPredicateProduct(numerator, d, product);
-}
-
-// Use the actual packed signs when an operand depends on Index32 metadata.
-Val* convertNarrowMetadataPredicate(
-    Val* numerator,
-    Val* threshold,
-    Val* denominator,
-    const Context& context) {
-  if (context.preserveError() || !isValidDenominator(denominator, context) ||
-      !prove::emitsSignedInteger(denominator, DataType::Int32)) {
-    return nullptr;
-  }
-  if (prove::emitsSignedInteger(numerator, DataType::Int32) &&
-      matchingRemainderProduct(numerator, threshold, denominator) != nullptr) {
-    // For a defined evaluation of (x % (D*d)) / d, the remainder magnitude
-    // is strictly below |D*d|. The quotient magnitude is thus below |D|, so
-    // the comparison with D is true exactly when D is positive. D is nonzero
-    // on these evaluations. Its packed sign bit selects the result.
-    auto* sign_bit = IrBuilder::create<Val>(
-        int64_t{1} << std::numeric_limits<int32_t>::digits);
-    auto* packed_threshold = IrBuilder::maybeCastExpr(DataType::Int, threshold);
-    return IrBuilder::eqExpr(
-        IrBuilder::bitwiseAndExpr(packed_threshold, sign_bit),
-        IrBuilder::create<Val>(0L));
-  }
-  if (auto* predicate =
-          narrowGroupedPredicate(numerator, threshold, denominator, context)) {
-    return predicate;
-  }
-  if (!prove::emitsSignedInteger(numerator, DataType::Int32)) {
-    return nullptr;
-  }
-  // Shifting the widened index by the divisor and one fits in signed 64-bit.
-  auto* d = IrBuilder::maybeCastExpr(DataType::Int, denominator);
-  Val* product = nullptr;
-  const bool product_has_correction_headroom =
-      prove::emitsSignedInteger(threshold, DataType::Int32);
-  if (product_has_correction_headroom) {
-    // The product has magnitude at most 2^62, leaving room for a correction
-    // with magnitude at most 2^31.
-    product = IrBuilder::mulExpr(
-        IrBuilder::maybeCastExpr(DataType::Int, threshold), d);
-  } else if (
-      !isFlattenedAdd(threshold) && !isFlattenedMul(threshold) &&
-      !hasCheckedLaunchGrouping(
-          threshold, checkedLaunchProducts(threshold->container())) &&
-      prove::emitsSignedInteger(threshold, DataType::Int) &&
-      prove::isPredicateProductInRange(threshold, d, context)) {
-    product = IrBuilder::mulExpr(threshold, d);
-  } else {
-    product = boundedPredicateProduct(threshold, denominator, context);
-  }
-  return product == nullptr
-      ? nullptr
-      : signedPredicateProduct(
-            numerator, d, product, product_has_correction_headroom);
+  return prove::checkedGridProduct(factors, context);
 }
 
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
@@ -3230,61 +3060,75 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
       !is_signed_integer(rhs)) {
     return value;
   }
-  if (value->container()->isA<kir::Kernel>() &&
-      value->kernel()->indexType() == DataType::Int32 &&
-      (prove::hasNarrowTensorMetadata(numerator) ||
-       prove::hasNarrowTensorMetadata(denominator))) {
-    if (auto* predicate = convertNarrowMetadataPredicate(
-            numerator, rhs, denominator, context)) {
-      return predicate;
-    }
+  const auto dtype = prove::resolveIndexDtype(
+      promoteType(rhs->dtype(), denominator->dtype()), value->container());
+  const bool in_kernel = value->container()->isA<kir::Kernel>();
+  const bool packed_index =
+      in_kernel && value->kernel()->indexType() == DataType::Int32;
+  const bool packed_numerator =
+      packed_index && prove::hasNarrowTensorMetadata(numerator);
+  const bool packed_denominator =
+      packed_index && prove::hasNarrowTensorMetadata(denominator);
+  if (in_kernel && (dtype == DataType::Int32 || dtype == DataType::Int) &&
+      (!prove::emitsSignedInteger(rhs, dtype) ||
+       !prove::emitsSignedInteger(denominator, dtype) ||
+       (dtype == DataType::Int32 && !prove::emitsSignedInteger(lhs, dtype)))) {
     return value;
   }
-  if (isValidDenominator(denominator, context) &&
-      prove::isNonNegative(numerator, context) &&
-      prove::isNonNegative(denominator, context)) {
-    auto* multiplier = denominator;
-    auto* threshold = rhs;
-    const auto* products = checkedLaunchProducts(threshold->container());
-    Val* new_rhs = nullptr;
-    if (!threshold->isOne() && !multiplier->isOne() &&
-        (isFlattenedMul(threshold) || isFlattenedMul(multiplier) ||
-         hasCheckedLaunchGrouping(threshold, products) ||
-         hasCheckedLaunchGrouping(multiplier, products) ||
-         isFlattenedAdd(threshold) || isFlattenedAdd(multiplier) ||
-         !prove::isPredicateProductInRange(threshold, multiplier, context))) {
-      if (prove::isNonNegative(threshold, context)) {
-        // A defined evaluation of the original remainder already evaluates
-        // this product. Reuse its grouping and arithmetic width.
-        new_rhs = matchingRemainderProduct(numerator, threshold, multiplier);
-      }
-      if (new_rhs == nullptr) {
-        new_rhs = boundedPredicateProduct(threshold, multiplier, context);
-      }
-      if (new_rhs == nullptr) {
-        if ((threshold->isConst() && multiplier->isConst()) ||
-            !value->container()->isA<kir::Kernel>() ||
-            !prove::emitsSignedInteger(threshold, DataType::Int32) ||
-            !prove::emitsSignedInteger(multiplier, DataType::Int32)) {
-          return value;
-        }
-        // The product of two signed 32-bit values fits signed 64-bit.
-        // Cast the individual operands to preserve grouping in later passes.
-        static_assert(
-            2 * std::numeric_limits<int32_t>::digits <
-            std::numeric_limits<int64_t>::digits);
-        threshold = IrBuilder::maybeCastExpr(DataType::Int, threshold);
-        multiplier = IrBuilder::maybeCastExpr(DataType::Int, multiplier);
-      }
+  if ((packed_numerator || packed_denominator) && dtype == DataType::Int32 &&
+      !context.preserveError() && isValidDenominator(denominator, context) &&
+      matchingRemainderProduct(numerator, rhs, denominator) != nullptr) {
+    // When E = D*d, a defined (x % E) / d has magnitude strictly below
+    // |D|. The comparison is true exactly when the packed D is positive.
+    // Set all but the sign bit, keeping the computation in signed Int32.
+    auto* low_bits = IrBuilder::create<Val>(
+        int64_t{std::numeric_limits<int32_t>::max()}, DataType::Int32);
+    return IrBuilder::eqExpr(IrBuilder::bitwiseOrExpr(rhs, low_bits), low_bits);
+  }
+  const auto proven_nonnegative = [&](Val* operand, bool packed) {
+    if (packed) {
+      // Logical shape axioms do not describe the actual packed sign.
+      const auto lower = prove::constantBound(operand, false, context);
+      return lower && lower->value >= 0;
+    }
+    return prove::isNonNegative(operand, context);
+  };
+  if (packed_denominator && context.preserveError()) {
+    const auto lower = prove::constantBound(denominator, false, context);
+    if (!lower || lower->value <= 0) {
+      return value;
+    }
+  } else if (!isValidDenominator(denominator, context)) {
+    return value;
+  }
+  if (!proven_nonnegative(numerator, packed_numerator) ||
+      !proven_nonnegative(denominator, packed_denominator)) {
+    return value;
+  }
+  const auto* products = checkedLaunchProducts(rhs->container());
+  Val* new_rhs = nullptr;
+  if (!rhs->isOne() && !denominator->isOne() &&
+      (isFlattenedMul(rhs) || isFlattenedMul(denominator) ||
+       hasCheckedLaunchGrouping(rhs, products) ||
+       hasCheckedLaunchGrouping(denominator, products) || isFlattenedAdd(rhs) ||
+       isFlattenedAdd(denominator) ||
+       !prove::isPredicateProductInRange(rhs, denominator, dtype, context))) {
+    if (proven_nonnegative(
+            rhs, packed_index && prove::hasNarrowTensorMetadata(rhs))) {
+      // The original remainder already evaluates this exact product.
+      new_rhs = matchingRemainderProduct(numerator, rhs, denominator);
     }
     if (new_rhs == nullptr) {
-      new_rhs = maybeFlattenedOpOf(BinaryOpType::Mul, {threshold, multiplier});
+      new_rhs = boundedPredicateProduct(rhs, denominator, dtype, context);
     }
-    auto out = IrBuilder::create<Val>(DataType::Bool);
-    IrBuilder::create<BinaryOp>(BinaryOpType::LT, out, numerator, new_rhs);
-    return out;
+    if (new_rhs == nullptr) {
+      return value;
+    }
   }
-  return value;
+  if (new_rhs == nullptr) {
+    new_rhs = maybeFlattenedOpOf(BinaryOpType::Mul, {rhs, denominator});
+  }
+  return IrBuilder::ltExpr(numerator, new_rhs);
 }
 
 // Apply rule L to replace x % y with 0 if x can be proved to be a multiple of y
