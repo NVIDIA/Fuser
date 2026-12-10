@@ -1738,7 +1738,7 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
 // Prove the range of lhs * rhs by dividing the bounds before folding the
 // product. The interval contains zero, so truncation rounds the lower bound
 // up and the upper bound down, for either sign of rhs.
-bool canFoldDivisorProduct(
+bool isDivisorProductInRange(
     Val* lhs,
     Val* rhs,
     DataType dtype,
@@ -2223,7 +2223,7 @@ Val* cancelDivMod(Val* value, const Context& context) {
         if (lhs_rhs->isConst() && rhs->isConst()) {
           auto dtype = promoteType(lhs_rhs->dtype(), rhs->dtype());
           if (isIntegralType(dtype) &&
-              !prove::canFoldDivisorProduct(lhs_rhs, rhs, dtype, context)) {
+              !prove::isDivisorProductInRange(lhs_rhs, rhs, dtype, context)) {
             return value;
           }
           return IrBuilder::divExpr(
