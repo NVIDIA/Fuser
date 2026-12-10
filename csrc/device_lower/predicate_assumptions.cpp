@@ -8,6 +8,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <device_lower/lower2device.h>
 #include <device_lower/predicate_assumptions.h>
+#include <expr_simplifier.h>
 #include <ir/builder.h>
 #include <ir/utils.h>
 #include <multidevice/utils.h>
@@ -436,6 +437,11 @@ std::optional<int64_t> launchTileUpperBound(Val* tile) {
   return std::nullopt;
 }
 
+struct LaunchRangeAssumptions {
+  std::vector<Val*> assumptions;
+  std::vector<Val*> launch_checks;
+};
+
 void appendLaunchAssumptions(
     Val* extent,
     std::vector<LaunchRangeAssumptions>& assumptions) {
@@ -496,8 +502,6 @@ void appendLaunchAssumptions(
   assumptions.push_back(std::move(result));
 }
 
-} // namespace
-
 std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
     GpuLower& lower,
     Val* original,
@@ -518,6 +522,42 @@ std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
     }
   }
   return assumptions;
+}
+
+} // namespace
+
+Val* simplifyWithPredicateAssumptions(
+    GpuLower& lowered,
+    Val* value,
+    const std::list<VarInfo>& variables,
+    std::vector<Val*> assumptions) {
+  auto* simplified = simplifyExpr(value, variables, assumptions);
+  const auto useAssumptions = [&](const std::vector<Val*>& facts) {
+    const auto previous_size = assumptions.size();
+    assumptions.insert(assumptions.end(), facts.begin(), facts.end());
+    auto* candidate = simplifyExpr(value, variables, assumptions);
+    if (candidate->sameAs(simplified)) {
+      assumptions.resize(previous_size);
+      return false;
+    }
+    simplified = candidate;
+    return true;
+  };
+  for (const auto& facts :
+       getOutputShapeAssumptions(value, simplified, assumptions)) {
+    useAssumptions(facts);
+  }
+  // Register the launch checks only when the scoped facts change the result.
+  // A proof can remove its own witness by folding a predicate.
+  for (const auto& packet :
+       getLaunchRangeAssumptions(lowered, value, simplified)) {
+    if (useAssumptions(packet.assumptions)) {
+      for (auto* check : packet.launch_checks) {
+        lowered.requireLaunchExtent(check);
+      }
+    }
+  }
+  return simplified;
 }
 
 } // namespace nvfuser

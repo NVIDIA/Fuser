@@ -7,6 +7,7 @@
 // clang-format on
 #pragma once
 
+#include <list>
 #include <span>
 #include <vector>
 
@@ -14,6 +15,7 @@ namespace nvfuser {
 
 class GpuLower;
 class Val;
+struct VarInfo;
 
 // Each set uses the logical element count of one output tensor.
 std::vector<std::vector<Val*>> getOutputShapeAssumptions(
@@ -21,16 +23,11 @@ std::vector<std::vector<Val*>> getOutputShapeAssumptions(
     Val* simplified,
     std::span<Val* const> assumptions = {});
 
-struct LaunchRangeAssumptions {
-  std::vector<Val*> assumptions;
-  std::vector<Val*> launch_checks;
-};
-
-// Return one group of assumptions per matching raw grid expression. Lowering
-// installs the corresponding checks only when it uses that group.
-std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
-    GpuLower& lower,
-    Val* original,
-    Val* simplified);
+// Use scoped shape and launch facts and record any checks the result requires.
+Val* simplifyWithPredicateAssumptions(
+    GpuLower& lowered,
+    Val* value,
+    const std::list<VarInfo>& variables,
+    std::vector<Val*> assumptions);
 
 } // namespace nvfuser

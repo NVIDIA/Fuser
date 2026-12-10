@@ -362,36 +362,11 @@ std::vector<Val*> getAssumptions(const std::vector<kir::ForLoop*>& loops) {
 Val* CommonScalarMap::hoistScalar(
     Val* value,
     const std::vector<kir::ForLoop*>& loops) {
-  auto& lowered = *GpuLower::current();
-  const auto variables = getVariableInfo(value, loops);
-  auto assumptions = getAssumptions(loops);
-  auto* simplified = simplifyExpr(value, variables, assumptions);
-  const auto useAssumptions = [&](const std::vector<Val*>& facts) {
-    const auto previous_size = assumptions.size();
-    assumptions.insert(assumptions.end(), facts.begin(), facts.end());
-    auto* candidate = simplifyExpr(value, variables, assumptions);
-    if (candidate->sameAs(simplified)) {
-      assumptions.resize(previous_size);
-      return false;
-    }
-    simplified = candidate;
-    return true;
-  };
-  for (const auto& facts :
-       getOutputShapeAssumptions(value, simplified, assumptions)) {
-    useAssumptions(facts);
-  }
-  // Register the launch checks only when the scoped facts change the result.
-  // A proof can remove its own witness by folding a predicate.
-  for (const auto& packet :
-       getLaunchRangeAssumptions(lowered, value, simplified)) {
-    if (useAssumptions(packet.assumptions)) {
-      for (auto* check : packet.launch_checks) {
-        lowered.requireLaunchExtent(check);
-      }
-    }
-  }
-  value = simplified;
+  value = simplifyWithPredicateAssumptions(
+      *GpuLower::current(),
+      value,
+      getVariableInfo(value, loops),
+      getAssumptions(loops));
   std::vector<Val*> seen_subexprs;
   return hoistScalarImpl(
              value,
