@@ -21,6 +21,7 @@
 #include <options.h>
 #include "base.h"
 
+#include <c10/util/ScopeExit.h>
 #include <c10/util/safe_numerics.h>
 
 #include <cmath>
@@ -289,10 +290,6 @@ class Context {
     return raw_less_equal_;
   }
 
-  bool hasScalarEqualities() const {
-    return equalities_.size() != 0;
-  }
-
   bool areEqual(Val* lhs, Val* rhs) const {
     if (lhs->sameAs(rhs)) {
       return true;
@@ -339,6 +336,8 @@ class Context {
 
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_than_cache_;
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_equal_cache_;
+  mutable std::vector<std::pair<Val*, Val*>> active_less_than_;
+  mutable std::vector<std::pair<Val*, Val*>> active_less_equal_;
 
  private:
   static bool dependsOnPackedMetadata(Val* value) {
@@ -1782,15 +1781,33 @@ bool hasCompatibleSign(Val* x, Val* y, const Context& context) {
   return isNonNegative(x, context) && isNonNegative(y, context);
 }
 
-#define CACHE_AND_RETURN_LT(value)                               \
-  context.less_than_cache_.emplace(std::make_pair(x, y), value); \
+// Recursive sign and transitivity queries can revisit a comparison, even
+// with a newly created constant on one side. Such a cycle proves nothing.
+bool isActiveComparison(
+    const std::vector<std::pair<Val*, Val*>>& active,
+    Val* x,
+    Val* y) {
+  return std::ranges::any_of(active, [&](const auto& query) {
+    return query.first->sameAs(x) && query.second->sameAs(y);
+  });
+}
+
+#define CACHE_AND_RETURN_LT(value)                    \
+  context.less_than_cache_.emplace(cache_key, value); \
   return value
 
 bool lessThan(Val* x, Val* y, const Context& context, int depth) {
-  auto cache_it = context.less_than_cache_.find({x, y});
-  if (cache_it != context.less_than_cache_.end()) {
-    return cache_it->second;
+  const auto cache_key = std::make_pair(x, y);
+  const auto cached = context.less_than_cache_.find(cache_key);
+  if (cached != context.less_than_cache_.end()) {
+    return cached->second;
   }
+  if (isActiveComparison(context.active_less_than_, x, y)) {
+    return false;
+  }
+  context.active_less_than_.push_back(cache_key);
+  const auto leave =
+      c10::make_scope_exit([&] { context.active_less_than_.pop_back(); });
   // Max recursion depth of 2 levels was tested to be sufficient transitivity
   // to address the test case in https://github.com/NVIDIA/Fuser/pull/1827. For
   // that test, I observed the following test CPU runtimes (average of ten
@@ -1865,12 +1882,8 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
 
 #undef CACHE_AND_RETURN_LT
 
-#define CACHE_AND_RETURN_LE(value)                                  \
-  if (has_equalities) {                                             \
-    context.less_equal_cache_.at(cache_key) = value;                \
-  } else {                                                          \
-    context.less_equal_cache_.emplace(std::make_pair(x, y), value); \
-  }                                                                 \
+#define CACHE_AND_RETURN_LE(value)                     \
+  context.less_equal_cache_.emplace(cache_key, value); \
   return value
 
 bool lessEqual(Val* x, Val* y, const Context& context) {
@@ -1879,12 +1892,12 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
   if (cached != context.less_equal_cache_.end()) {
     return cached->second;
   }
-  const bool has_equalities = context.hasScalarEqualities();
-  if (has_equalities) {
-    // An equality can make two endpoints of a weak-order chain identical.
-    // A recursive query through that cycle does not establish the bound.
-    context.less_equal_cache_.emplace(cache_key, false);
+  if (isActiveComparison(context.active_less_equal_, x, y)) {
+    return false;
   }
+  context.active_less_equal_.push_back(cache_key);
+  const auto leave =
+      c10::make_scope_exit([&] { context.active_less_equal_.pop_back(); });
 
   x = context.equalConstant(foldConstants(x));
   y = context.equalConstant(foldConstants(y));
