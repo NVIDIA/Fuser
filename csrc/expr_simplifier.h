@@ -160,10 +160,6 @@ NVF_API Val* simplifyExpr(
     std::vector<Val*> assumptions = {},
     bool preserve_error = false);
 
-// The lowered kernel relies on shapes checked by KernelExecutor.
-inline constexpr char kRequiresExecutorShapeValidation[] =
-    "requires_executor_shape_validation";
-
 class Context;
 namespace assoc_comm {
 // The expression type that represents the flattened ops. For example, if I have

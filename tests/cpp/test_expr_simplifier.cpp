@@ -1415,7 +1415,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
       BinaryOpType::Mul);
 
   EXPECT_TRUE(lowered.validations().empty());
-  EXPECT_FALSE(kernel->hasManaged(kRequiresExecutorShapeValidation));
+  EXPECT_FALSE(kernel->requiresExecutorValidation());
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsClampedPackedDivisor) {

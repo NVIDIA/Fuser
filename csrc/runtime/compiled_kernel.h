@@ -193,7 +193,8 @@ class CompiledKernel : public CompiledKernelBase {
       int64_t group_id,
       const std::vector<std::function<void(GpuLower*)>>& pre_lowering_hooks,
       const std::vector<std::function<void(kir::Kernel*)>>&
-          post_lowering_hooks);
+          post_lowering_hooks,
+      bool executor_validation = false);
 
   NVF_API CompiledKernel(
       Fusion* fusion,

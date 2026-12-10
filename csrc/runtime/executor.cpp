@@ -237,9 +237,6 @@ void KernelExecutor::compile(
 
   // Lowered is needed to compute launch parameters as it uses the CA map. We
   // could modify that, but simply generating that part first.
-  auto lowering_hooks = lowering_hooks_;
-  lowering_hooks.emplace_back(
-      [](GpuLower* lower) { lower->enableLaunchExtentValidations(); });
   compiled_kernel_ = std::make_unique<CompiledKernel>(
       fusion,
       compile_params,
@@ -249,8 +246,9 @@ void KernelExecutor::compile(
       concrete_id_,
       runtime_id_,
       group_id_,
-      lowering_hooks,
-      post_lowering_hooks_);
+      lowering_hooks_,
+      post_lowering_hooks_,
+      /*executor_validation=*/true);
 
   // TODO: pass block_size here;
   std::optional<int64_t> dynamic_smem = std::nullopt;
@@ -341,7 +339,11 @@ LaunchParams KernelExecutor::computeLaunchParams(
   auto data_cache = compileTimeDataCache();
 
   auto lower = compiled_kernel_->lowered().get();
-  lower->validateLaunchExtents(expr_eval);
+  for (auto* condition : lower->launchExtentValidations()) {
+    NVF_CHECK(
+        expr_eval.evaluate(condition).as<bool>(),
+        "Launch extent exceeds the supported CUDA grid or integer range");
+  }
   if (compiled_kernel_->getUsedTVs().empty()) {
     compiled_kernel_->setUsedTVs();
   }

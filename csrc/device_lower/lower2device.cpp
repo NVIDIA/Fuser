@@ -33,7 +33,6 @@
 #include <device_lower/pass/warp_reduce.h>
 #include <device_lower/utils.h>
 #include <device_lower/validation.h>
-#include <expr_evaluator.h>
 #include <expr_simplifier.h>
 #include <fusion.h>
 #include <id_model/id_model.h>
@@ -48,8 +47,6 @@ namespace nvfuser {
 
 thread_local GpuLower* active_gpu_lower = nullptr; // NOLINT
 namespace {
-
-constexpr auto kLaunchExtentValidations = "launch_extent_validations";
 
 class KIRCleaner : public OptOutDispatch {
  public:
@@ -259,15 +256,16 @@ struct LowerGuard {
 
 } // namespace
 
-kir::Kernel* GpuLower::run() {
+kir::Kernel* GpuLower::run(bool executor_validation) {
+  executor_validation_ = executor_validation;
   FusionGuard fg(fusion_);
   LowerGuard lower_guard(this);
   FusionInfoGuard fusion_info_guard(&info_);
 
   // Input sizes have been replaced and the executor has enabled
   // validation of the input bindings this kernel will use.
-  if (hasLaunchExtentValidations() && assumeLogicalSizeEqualities(fusion_)) {
-    fusion_->manage(kRequiresExecutorShapeValidation, true);
+  if (usesExecutorValidation() && assumeLogicalSizeEqualities(fusion_)) {
+    kernel()->requireExecutorValidation();
   }
 
   // Reorder expressions for loop-nest generation respecting computeAt
@@ -526,32 +524,12 @@ bool GpuLower::hasCurrent() {
   return active_gpu_lower != nullptr;
 }
 
-void GpuLower::enableLaunchExtentValidations() {
-  kernel()->manage(kLaunchExtentValidations, std::vector<Val*>{});
-}
-
-bool GpuLower::hasLaunchExtentValidations() const {
-  return kernel()->hasManaged(kLaunchExtentValidations);
-}
-
 void GpuLower::requireLaunchExtent(Val* condition) {
-  auto& checks =
-      kernel()->getManaged<std::vector<Val*>>(kLaunchExtentValidations);
-  if (std::ranges::none_of(
-          checks, [&](Val* check) { return condition->sameAs(check); })) {
-    checks.push_back(condition);
-    kernel()->manage(kRequiresExecutorShapeValidation, true);
-  }
-}
-
-void GpuLower::validateLaunchExtents(ExpressionEvaluator& evaluator) const {
-  if (hasLaunchExtentValidations()) {
-    for (auto* condition :
-         kernel()->getManaged<std::vector<Val*>>(kLaunchExtentValidations)) {
-      NVF_CHECK(
-          evaluator.evaluate(condition).as<bool>(),
-          "Launch extent exceeds the supported CUDA grid or integer range");
-    }
+  if (std::ranges::none_of(launch_extent_validations_, [&](Val* check) {
+        return condition->sameAs(check);
+      })) {
+    launch_extent_validations_.push_back(condition);
+    kernel()->requireExecutorValidation();
   }
 }
 

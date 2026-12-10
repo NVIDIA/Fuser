@@ -38,7 +38,6 @@
 #include "bfs.h"
 #include "driver_api.h"
 #include "expr_evaluator.h"
-#include "expr_simplifier.h"
 #include "fusion_profiler.h"
 #include "host_ir/evaluator.h"
 #include "host_ir/jit_constants.h"
@@ -663,7 +662,7 @@ class HostIrCompileDispatcher : public OptInDispatch {
   void handle(hir::LaunchKernel* launch_kernel) final {
     const auto* kernel = launch_kernel->compiledKernel()->kernel();
     NVF_CHECK(
-        !kernel->hasManaged(kRequiresExecutorShapeValidation),
+        !kernel->requiresExecutorValidation(),
         "Kernels that require shape validation must be lowered with HostIrJit "
         "enabled before direct launch");
     llvm::Module* module = builder().GetInsertBlock()->getParent()->getParent();

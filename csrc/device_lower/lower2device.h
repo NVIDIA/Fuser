@@ -77,7 +77,7 @@ class GpuLower : public NonCopyable {
 
   //! Actually run the lowering by executing the passes in the order given by
   //! passes_
-  NVF_API kir::Kernel* run();
+  NVF_API kir::Kernel* run(bool executor_validation = false);
 
   const PrimDataType& indexType() const {
     return cparams_.index_type.value();
@@ -300,11 +300,15 @@ class GpuLower : public NonCopyable {
     return validations_;
   }
 
+  bool usesExecutorValidation() const {
+    return executor_validation_;
+  }
+
   // The executor checks these predicates before evaluating the launch extent.
-  void enableLaunchExtentValidations();
-  bool hasLaunchExtentValidations() const;
   void requireLaunchExtent(Val* condition);
-  void validateLaunchExtents(ExpressionEvaluator& evaluator) const;
+  const std::vector<Val*>& launchExtentValidations() const {
+    return launch_extent_validations_;
+  }
 
   // Get the index variable assigned for a given loop ID. Currently
   //  it's a wrapper around ComputeAtMap::getIndexVariable or
@@ -446,6 +450,8 @@ class GpuLower : public NonCopyable {
   //! "extent mod split_factor == 0" and an error message for divisibility check
   //! for vectorization.
   std::vector<std::pair<const Val*, std::string>> validations_;
+  std::vector<Val*> launch_extent_validations_;
+  bool executor_validation_ = false;
 
   Fusion* fusion_ = nullptr;
 

@@ -512,7 +512,7 @@ std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
     GpuLower& lower,
     Val* original,
     Val* simplified) {
-  if (!lower.hasLaunchExtentValidations() ||
+  if (!lower.usesExecutorValidation() ||
       lower.indexType() != DataType::Int ||
       isOptionEnabled(EnableOption::HostIrJit)) {
     return {};

@@ -2342,7 +2342,7 @@ bool isPredicateProductInRange(
   }
   if (lhs_lower->uses_input_shape || lhs_upper->uses_input_shape ||
       rhs_lower->uses_input_shape || rhs_upper->uses_input_shape) {
-    lhs->container()->manage(kRequiresExecutorShapeValidation, true);
+    lhs->kernel()->requireExecutorValidation();
   }
   return true;
 }
@@ -2371,8 +2371,7 @@ bool arePartialProductsInRange(
     magnitude_product *= std::max({int64_t{1}, -lower->value, upper->value});
   }
   if (uses_input_shape) {
-    factors.front()->container()->manage(
-        kRequiresExecutorShapeValidation, true);
+    factors.front()->kernel()->requireExecutorValidation();
   }
   return true;
 }
@@ -2654,7 +2653,7 @@ bool isProductBoundedByInputShapeVolume(
       !isProductBoundedByShapeVolume(factors, shape, context)) {
     return false;
   }
-  factors.front()->container()->manage(kRequiresExecutorShapeValidation, true);
+  factors.front()->kernel()->requireExecutorValidation();
   return true;
 }
 

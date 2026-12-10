@@ -1133,7 +1133,8 @@ NVF_API CompiledKernel::CompiledKernel(
     int64_t runtime_id,
     int64_t group_id,
     const std::vector<std::function<void(GpuLower*)>>& pre_lowering_hooks,
-    const std::vector<std::function<void(kir::Kernel*)>>& post_lowering_hooks)
+    const std::vector<std::function<void(kir::Kernel*)>>& post_lowering_hooks,
+    bool executor_validation)
     : CompiledKernelBase(
           device,
           scheduler_type,
@@ -1149,7 +1150,7 @@ NVF_API CompiledKernel::CompiledKernel(
   for (const auto& hook : pre_lowering_hooks) {
     hook(lowered_.get());
   }
-  lowered_->run();
+  lowered_->run(executor_validation);
   for (const auto& hook : post_lowering_hooks) {
     hook(lowered_->kernel());
   }
