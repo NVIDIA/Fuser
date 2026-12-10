@@ -1873,7 +1873,8 @@ std::optional<int64_t> inputExtentUpperBound(Val* value) {
 std::optional<int64_t> constantBound(
     Val* value,
     bool upper,
-    const Context& context) {
+    const Context& context,
+    bool* uses_input_shape = nullptr) {
   if (value->isConst()) {
     return value->value().as<int64_t>();
   }
@@ -1891,8 +1892,11 @@ std::optional<int64_t> constantBound(
     } else if (dtype == DataType::Int32) {
       result = std::numeric_limits<int32_t>::max();
     } else if (dtype == DataType::Int) {
-      result = inputExtentUpperBound(value).value_or(
-          std::numeric_limits<int64_t>::max());
+      const auto max = std::numeric_limits<int64_t>::max();
+      result = inputExtentUpperBound(value).value_or(max);
+      if (uses_input_shape != nullptr && *result < max) {
+        *uses_input_shape = true;
+      }
     }
   } else if (auto* extremum = dynamic_cast<FOp*>(value->definition());
              extremum != nullptr &&
@@ -1905,7 +1909,7 @@ std::optional<int64_t> constantBound(
     // In the opposite direction every operand needs a bound.
     const bool needs_all_bounds = is_min != upper;
     for (auto* input : extremum->inputs()) {
-      const auto bound = constantBound(input, upper, context);
+      const auto bound = constantBound(input, upper, context, uses_input_shape);
       if (!bound) {
         if (needs_all_bounds) {
           result.reset();
@@ -1920,7 +1924,7 @@ std::optional<int64_t> constantBound(
              value->dtype() == DataType::Int &&
              unary->in()->isIntegralScalar() &&
              !isUnsignedIntegralType(unary->in()->dtype())) {
-    result = constantBound(unary->in(), upper, context);
+    result = constantBound(unary->in(), upper, context, uses_input_shape);
   } else if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
              binary != nullptr && binary->rhs()->isConst() &&
              binary->rhs()->isIntegralScalar() &&
@@ -1930,8 +1934,9 @@ std::optional<int64_t> constantBound(
     if (divisor > 0 &&
         (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv)) {
       const auto lower = constantBound(binary->lhs(), false, context);
-      const auto bound =
-          upper ? constantBound(binary->lhs(), true, context) : lower;
+      const auto bound = upper
+          ? constantBound(binary->lhs(), true, context, uses_input_shape)
+          : lower;
       if (lower && *lower >= 0 && bound && *bound >= *lower) {
         // Compute the ceiling without forming the potentially overflowing sum
         // bound + divisor - 1.
@@ -1974,22 +1979,32 @@ bool isProductInRangeWithNonNegativeRhs(
     Val* rhs,
     const Context& context) {
   const auto dtype = promoteType(lhs->dtype(), rhs->dtype());
+  bool uses_input_shape = false;
   const auto rhs_lower = constantBound(rhs, false, context);
-  const auto rhs_upper = constantBound(rhs, true, context);
+  const auto rhs_upper = constantBound(rhs, true, context, &uses_input_shape);
   if (!rhs_lower || *rhs_lower < 0 || !rhs_upper || *rhs_upper < *rhs_lower) {
     return false;
   }
   auto* multiplier = IrBuilder::create<Val>(*rhs_upper);
-  if (lhs->isConst()) {
-    return isProductInRange(lhs, multiplier, dtype, context);
+  const bool fits = [&] {
+    if (lhs->isConst()) {
+      return isProductInRange(lhs, multiplier, dtype, context);
+    }
+    const auto lhs_lower = constantBound(lhs, false, context);
+    const auto lhs_upper = constantBound(lhs, true, context, &uses_input_shape);
+    return lhs_lower && lhs_upper &&
+        isProductInRange(
+               IrBuilder::create<Val>(*lhs_lower),
+               multiplier,
+               dtype,
+               context) &&
+        isProductInRange(
+               IrBuilder::create<Val>(*lhs_upper), multiplier, dtype, context);
+  }();
+  if (fits && uses_input_shape) {
+    lhs->container()->manage(kRequiresExecutorShapeValidation, true);
   }
-  const auto lhs_lower = constantBound(lhs, false, context);
-  const auto lhs_upper = constantBound(lhs, true, context);
-  return lhs_lower && lhs_upper &&
-      isProductInRange(
-             IrBuilder::create<Val>(*lhs_lower), multiplier, dtype, context) &&
-      isProductInRange(
-             IrBuilder::create<Val>(*lhs_upper), multiplier, dtype, context);
+  return fits;
 }
 
 // Check which scalar expressions codegen emits in a given signed width.
@@ -2144,8 +2159,12 @@ bool isProductBoundedByInputShapeVolume(
       shape[axis] = IrBuilder::getItemExpr(logical_sizes, (int64_t)axis);
     }
   }
-  return isProductBoundedByShapeVolume(
-      factors, shape, std::numeric_limits<int64_t>::max(), context);
+  if (!isProductBoundedByShapeVolume(
+          factors, shape, std::numeric_limits<int64_t>::max(), context)) {
+    return false;
+  }
+  tensor->container()->manage(kRequiresExecutorShapeValidation, true);
+  return true;
 }
 
 bool isProductBoundedByOutputShapeVolume(
@@ -2596,11 +2615,13 @@ Val* boundedPredicateProduct(
       })) {
     return nullptr;
   }
+  bool uses_input_shape = false;
   const bool bounded_by_factors = grouped && [&] {
     int64_t upper_product = 1;
     for (auto* factor : factors) {
       const auto lower = prove::constantBound(factor, false, context);
-      const auto upper = prove::constantBound(factor, true, context);
+      const auto upper =
+          prove::constantBound(factor, true, context, &uses_input_shape);
       if (!lower || !upper || *lower < 0 || *upper < *lower ||
           *upper > std::numeric_limits<int64_t>::max() / upper_product) {
         return false;
@@ -2613,6 +2634,9 @@ Val* boundedPredicateProduct(
       !prove::isProductBoundedByInputShapeVolume(factors, context) &&
       !prove::isProductBoundedByOutputShapeVolume(factors, context)) {
     return nullptr;
+  }
+  if (bounded_by_factors && uses_input_shape) {
+    threshold->container()->manage(kRequiresExecutorShapeValidation, true);
   }
   for (auto*& factor : factors) {
     factor = IrBuilder::maybeCastExpr(DataType::Int, factor);

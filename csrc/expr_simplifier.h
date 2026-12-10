@@ -170,6 +170,10 @@ Val* simplifyExpr(
     bool preserve_error,
     GpuLower* lowered);
 
+// The lowered kernel relies on shapes checked by KernelExecutor.
+inline constexpr char kRequiresExecutorShapeValidation[] =
+    "requires_executor_shape_validation";
+
 class Context;
 namespace assoc_comm {
 // The expression type that represents the flattened ops. For example, if I have

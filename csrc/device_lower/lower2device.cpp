@@ -606,6 +606,7 @@ void GpuLower::requireMaterializedOutputShape(
   // Preserve the explicit zero check: empty tensors have zero volume even
   // when multiplying the remaining extents would overflow.
   validations_.emplace_back(fits, message);
+  fusion_->manage(kRequiresExecutorShapeValidation, true);
 }
 
 void GpuLower::propagateExprInfo(const Expr* old_expr, const Expr* new_expr) {
