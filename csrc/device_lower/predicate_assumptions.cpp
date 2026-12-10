@@ -467,7 +467,8 @@ std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
   }
   const auto& dimensions = lower.info().parallelDimensionMap();
   std::vector<LaunchRangeAssumptions> assumptions;
-  for (auto axis : {ParallelType::BIDx, ParallelType::BIDy, ParallelType::BIDz}) {
+  for (auto axis :
+       {ParallelType::BIDx, ParallelType::BIDy, ParallelType::BIDz}) {
     if (auto* extent = dimensions.getRaw(axis)) {
       appendLaunchAssumptions(extent, assumptions);
     }
