@@ -1334,6 +1334,71 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsMinMaxFactors) {
                   ->sameAs(max_predicate));
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsStaticInputExtent) {
+  auto* fusion = FusionGuard::getCurFusion();
+  fusion->addInput(makeConcreteTensor({-1, 100}));
+  fusion->addInput(makeConcreteTensor({-1, 0}));
+  kir::Kernel kernel(fusion, DataType::Int);
+  FusionGuard guard(&kernel);
+  auto* index = IrBuilder::create<Val>(DataType::Index);
+  auto* multiplier = IrBuilder::create<Val>(99L, DataType::Index);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(index, kernel.zeroVal())};
+  for (const auto& [input, in_range] :
+       {std::pair{kernel.inputs()[0], true},
+        std::pair{kernel.inputs()[1], false}}) {
+    auto* rows = IrBuilder::getItemExpr(
+        IrBuilder::getAttrExpr(
+            IrBuilder::metadataExpr(input->as<TensorView>()), "logical_size"),
+        PolymorphicValue(0L));
+    auto* predicate =
+        IrBuilder::ltExpr(IrBuilder::divExpr(index, multiplier), rows);
+    auto* expected = in_range
+        ? IrBuilder::ltExpr(index, IrBuilder::mulExpr(rows, multiplier))
+        : predicate;
+    EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(expected));
+  }
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
+  auto* fusion = FusionGuard::getCurFusion();
+  fusion->addInput(makeSymbolicTensor(4));
+  kir::Kernel kernel(fusion, DataType::Int);
+  FusionGuard guard(&kernel);
+  auto* input = kernel.inputs().front();
+  auto* sizes = IrBuilder::getAttrExpr(
+      IrBuilder::metadataExpr(input->as<TensorView>()), "logical_size");
+  auto* rows = IrBuilder::getItemExpr(sizes, PolymorphicValue(0L));
+  auto* columns = IrBuilder::getItemExpr(sizes, 1L);
+  auto* depth = IrBuilder::getItemExpr(sizes, 2L);
+  auto* batch = IrBuilder::getItemExpr(sizes, 3L);
+  auto* tile = IrBuilder::create<Val>(32L, DataType::Index);
+  auto* index = IrBuilder::create<Val>(DataType::Index);
+  auto* threshold =
+      IrBuilder::mulExpr(rows, IrBuilder::ceilDivExpr(columns, tile));
+  auto make_predicate = [&](Val* extent) {
+    return IrBuilder::ltExpr(
+        IrBuilder::divExpr(index, IrBuilder::ceilDivExpr(extent, tile)),
+        threshold);
+  };
+  std::vector<Val*> assumptions = {IrBuilder::geExpr(index, kernel.zeroVal())};
+  for (auto* extent : {rows, columns, depth}) {
+    assumptions.push_back(IrBuilder::gtExpr(extent, kernel.zeroVal()));
+  }
+  auto* predicate = make_predicate(depth);
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+  assumptions.push_back(IrBuilder::gtExpr(batch, kernel.zeroVal()));
+  auto* simplified = simplifyExpr(predicate, {}, assumptions);
+  auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(index));
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Int);
+
+  auto* repeated_axis = make_predicate(columns);
+  EXPECT_TRUE(
+      simplifyExpr(repeated_axis, {}, assumptions)->sameAs(repeated_axis));
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulConstantProductRange) {
   auto check = [](DataType dtype, int64_t threshold, bool in_range) {
     auto numerator = IrBuilder::create<Val>(dtype);

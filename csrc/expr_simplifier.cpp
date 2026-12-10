@@ -15,6 +15,7 @@
 #include <ir/iostream.h>
 #include <ir/utils.h>
 #include <kernel.h>
+#include <multidevice/utils.h>
 #include <options.h>
 #include "base.h"
 
@@ -25,6 +26,7 @@
 #include <memory>
 #include <numeric>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -1770,6 +1772,80 @@ bool isProductInRange(
 
 bool emitsSignedInteger(Val* value, DataType expected);
 
+struct InputTensorExtent {
+  TensorView* tensor;
+  Val* sizes;
+  int64_t axis;
+};
+
+// Recognize only the logical sizes supplied by the executor for an input
+// tensor. Allocation sizes, sharding, and packed element types can describe a
+// different shape from the one whose element count ATen checked.
+std::optional<InputTensorExtent> inputTensorExtent(Val* value) {
+  // Index32 metadata can narrow a large zero-stride dimension. The
+  // range of a product would still be bounded, but the predicate also
+  // needs its original divisor's sign to be preserved.
+  if (value->dtype() != DataType::Index ||
+      !value->container()->isA<kir::Kernel>() ||
+      value->kernel()->indexType() != DataType::Int ||
+      isOptionEnabled(EnableOption::HostIrJit)) {
+    return std::nullopt;
+  }
+  auto* item = dynamic_cast<GetItem*>(value->definition());
+  if (item == nullptr || !item->index()->isConstInt()) {
+    return std::nullopt;
+  }
+  auto* attr = dynamic_cast<GetAttr*>(item->array()->definition());
+  if (attr == nullptr || attr->attr() != "logical_size") {
+    return std::nullopt;
+  }
+  auto* metadata = dynamic_cast<GetMetaData*>(attr->struct_()->definition());
+  auto* tensor =
+      metadata == nullptr ? nullptr : dynamic_cast<TensorView*>(metadata->in());
+  if (tensor == nullptr || !tensor->isFusionInput() || tensor->isCpuScalar() ||
+      isSharded(tensor) ||
+      getShardedIterDomain(
+          tensor, ParallelType::Stream, DomainType::kAllocation) != nullptr ||
+      !getLastDimAdjustment(tensor->dtype()).isTrivial()) {
+    return std::nullopt;
+  }
+  const auto axis = item->index()->evaluate().as<int64_t>();
+  if (axis < 0 ||
+      axis >=
+          std::ssize(TensorDomain::noReductions(tensor->getLogicalDomain()))) {
+    return std::nullopt;
+  }
+  return InputTensorExtent{
+      .tensor = tensor, .sizes = item->array(), .axis = axis};
+}
+
+// Input binding checks constant non-broadcast extents. Their product bounds
+// the selected axis through the ATen input tensor's checked element count.
+std::optional<int64_t> staticInputExtentUpperBound(Val* value) {
+  auto extent = inputTensorExtent(value);
+  if (!extent) {
+    return std::nullopt;
+  }
+  const auto max = std::numeric_limits<int64_t>::max();
+  int64_t other_extents = 1;
+  for (const auto& [axis, id] : enumerate(
+           TensorDomain::noReductions(extent->tensor->getLogicalDomain()))) {
+    if (axis == extent->axis) {
+      continue;
+    }
+    auto* size = id->getMaybeExpandedExtent();
+    if (id->isBroadcast() || !size->isConstInt()) {
+      return std::nullopt;
+    }
+    const auto dim = size->evaluate().as<int64_t>();
+    if (dim <= 0 || dim > max / other_extents) {
+      return std::nullopt;
+    }
+    other_extents *= dim;
+  }
+  return max / other_extents;
+}
+
 // Find an inclusive bound from a literal or a comparison in the context.
 std::optional<int64_t> constantBound(
     Val* value,
@@ -1792,7 +1868,8 @@ std::optional<int64_t> constantBound(
     } else if (dtype == DataType::Int32) {
       result = std::numeric_limits<int32_t>::max();
     } else if (dtype == DataType::Int) {
-      result = std::numeric_limits<int64_t>::max();
+      result = staticInputExtentUpperBound(value).value_or(
+          std::numeric_limits<int64_t>::max());
     }
   } else if (auto* extremum = dynamic_cast<FOp*>(value->definition());
              extremum != nullptr &&
@@ -1939,6 +2016,110 @@ bool emitsSignedInteger(Val* value, DataType expected) {
     }
   }
   return false;
+}
+
+// On defined evaluations, a widening cast or division by a positive
+// constant does not increase the magnitude of a shape extent and keeps zero.
+Val* volumeFactorOperand(Val* factor) {
+  if (auto* unary = dynamic_cast<UnaryOp*>(factor->definition());
+      unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
+      factor->dtype() == DataType::Int &&
+      (emitsSignedInteger(unary->in(), DataType::Int32) ||
+       emitsSignedInteger(unary->in(), DataType::Int))) {
+    return unary->in();
+  }
+  if (auto* binary = dynamic_cast<BinaryOp*>(factor->definition());
+      binary != nullptr &&
+      (binary->getBinaryOpType() == BinaryOpType::Div ||
+       binary->getBinaryOpType() == BinaryOpType::CeilDiv) &&
+      binary->rhs()->isConstInt() &&
+      !isUnsignedIntegralType(binary->rhs()->dtype()) &&
+      binary->rhs()->evaluate().as<int64_t>() > 0) {
+    return binary->lhs();
+  }
+  return nullptr;
+}
+
+bool isProductBoundedByShapeVolume(
+    std::span<Val* const> factors,
+    std::span<Val* const> shape,
+    int64_t volume_limit,
+    const Context& context) {
+  if (factors.size() > shape.size() || volume_limit < 0) {
+    return false;
+  }
+  std::vector<bool> used_axis(shape.size(), false);
+  for (auto* factor : factors) {
+    bool matched = false;
+    for (auto* operand = factor; operand != nullptr && !matched;
+         operand = volumeFactorOperand(operand)) {
+      for (const auto& [axis, extent] : enumerate(shape)) {
+        if (!used_axis[axis] && operand->sameAs(extent)) {
+          used_axis[axis] = true;
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      return false;
+    }
+  }
+
+  bool may_be_empty = false;
+  for (const auto& [axis, extent] : enumerate(shape)) {
+    if (constantBound(extent, /*upper=*/false, context).value_or(0) > 0) {
+      continue;
+    }
+    if (!used_axis[axis]) {
+      return false;
+    }
+    may_be_empty = true;
+  }
+
+  // A nonempty shape bounds every distinct-axis partial product. A
+  // two-factor product has no additional multiplication before a zero
+  // factor, even if an empty shape supplies no bound on the other factor.
+  return !may_be_empty || factors.size() <= 2;
+}
+
+bool isProductBoundedByInputShapeVolume(
+    std::span<Val* const> factors,
+    const Context& context) {
+  TensorView* tensor = nullptr;
+  Val* logical_sizes = nullptr;
+  std::vector<Val*> shape;
+  for (auto* factor : factors) {
+    auto* operand = factor;
+    while (auto* input = volumeFactorOperand(operand)) {
+      operand = input;
+    }
+    auto extent = inputTensorExtent(operand);
+    if (!extent || (tensor != nullptr && tensor != extent->tensor)) {
+      return false;
+    }
+    if (tensor == nullptr) {
+      tensor = extent->tensor;
+      logical_sizes = extent->sizes;
+      shape.resize(
+          TensorDomain::noReductions(tensor->getLogicalDomain()).size());
+    }
+    if (shape[extent->axis] != nullptr) {
+      return false;
+    }
+    shape[extent->axis] = operand;
+  }
+  if (tensor == nullptr) {
+    return false;
+  }
+
+  for (const auto axis : arange(shape.size())) {
+    if (shape[axis] == nullptr) {
+      shape[axis] = IrBuilder::getItemExpr(logical_sizes, (int64_t)axis);
+    }
+  }
+  return isProductBoundedByShapeVolume(
+      factors, shape, std::numeric_limits<int64_t>::max(), context);
 }
 
 } // namespace prove
@@ -2355,9 +2536,7 @@ Val* boundedPredicateProduct(
     Val* threshold,
     Val* denominator,
     const Context& context) {
-  if (!isFlattenedMul(threshold) && !isFlattenedMul(denominator)) {
-    return nullptr;
-  }
+  const bool grouped = isFlattenedMul(threshold) || isFlattenedMul(denominator);
   std::vector<Val*> factors;
   for (auto* operand : {threshold, denominator}) {
     if (auto* mul = toFlattenedMul(operand->definition())) {
@@ -2366,20 +2545,29 @@ Val* boundedPredicateProduct(
       factors.push_back(operand);
     }
   }
-  int64_t upper_product = 1;
-  for (auto* factor : factors) {
-    if (isFlattenedAdd(factor) || isFlattenedMul(factor) ||
-        (!prove::emitsSignedInteger(factor, DataType::Int32) &&
-         !prove::emitsSignedInteger(factor, DataType::Int))) {
-      return nullptr;
+  if (std::ranges::any_of(factors, [](Val* factor) {
+        return isFlattenedAdd(factor) || isFlattenedMul(factor) ||
+            (!prove::emitsSignedInteger(factor, DataType::Int32) &&
+             !prove::emitsSignedInteger(factor, DataType::Int));
+      })) {
+    return nullptr;
+  }
+  const bool bounded_by_factors = grouped && [&] {
+    int64_t upper_product = 1;
+    for (auto* factor : factors) {
+      const auto lower = prove::constantBound(factor, false, context);
+      const auto upper = prove::constantBound(factor, true, context);
+      if (!lower || !upper || *lower < 0 || *upper < *lower ||
+          *upper > std::numeric_limits<int64_t>::max() / upper_product) {
+        return false;
+      }
+      upper_product *= std::max<int64_t>(1, *upper);
     }
-    const auto lower = prove::constantBound(factor, false, context);
-    const auto upper = prove::constantBound(factor, true, context);
-    if (!lower || !upper || *lower < 0 || *upper < *lower ||
-        *upper > std::numeric_limits<int64_t>::max() / upper_product) {
-      return nullptr;
-    }
-    upper_product *= std::max<int64_t>(1, *upper);
+    return true;
+  }();
+  if (!bounded_by_factors &&
+      !prove::isProductBoundedByInputShapeVolume(factors, context)) {
+    return nullptr;
   }
   for (auto*& factor : factors) {
     factor = IrBuilder::maybeCastExpr(DataType::Int, factor);
