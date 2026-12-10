@@ -18,9 +18,6 @@
 
 namespace nvfuser {
 
-// Bounds on arithmetic already evaluated by a device expression.
-std::vector<Val*> getDeviceArithmeticAssumptions(Val* value);
-
 // Hoisting common subexpressions for scalar expressions, including indices,
 // predicates, tensor factories, etc.
 //

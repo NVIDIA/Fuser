@@ -160,11 +160,6 @@ NVF_API Val* simplifyExpr(
     std::vector<Val*> assumptions = {},
     bool preserve_error = false);
 
-namespace prove {
-// Codegen may promote an inline expression independently of its IR dtype.
-bool emitsSignedInteger(Val* value, DataType expected);
-} // namespace prove
-
 // The lowered kernel relies on shapes checked by KernelExecutor.
 inline constexpr char kRequiresExecutorShapeValidation[] =
     "requires_executor_shape_validation";

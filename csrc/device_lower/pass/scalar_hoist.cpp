@@ -15,8 +15,6 @@
 #include <kernel_ir_dispatch.h>
 #include <options.h>
 
-#include <limits>
-
 #include <device_lower/pass/scalar_hoist.h>
 
 namespace nvfuser {
@@ -362,60 +360,12 @@ std::vector<Val*> getAssumptions(const std::vector<kir::ForLoop*>& loops) {
 
 } // namespace
 
-std::vector<Val*> getDeviceArithmeticAssumptions(Val* value) {
-  if (!value->container()->isA<kir::Kernel>()) {
-    return {};
-  }
-  std::vector<Val*> assumptions;
-  std::vector<Val*> pending{value};
-  std::unordered_set<Val*> visited;
-  while (!pending.empty()) {
-    auto* expression = pending.back();
-    pending.pop_back();
-    if (!expression->isScalar() || !visited.insert(expression).second ||
-        expression->definition() == nullptr) {
-      continue;
-    }
-    auto* definition = expression->definition();
-    pending.insert(
-        pending.end(),
-        definition->inputs().begin(),
-        definition->inputs().end());
-    auto* division = dynamic_cast<BinaryOp*>(definition);
-    if (division == nullptr ||
-        division->getBinaryOpType() != BinaryOpType::CeilDiv ||
-        !division->rhs()->isConstInt() ||
-        isUnsignedIntegralType(division->rhs()->dtype())) {
-      continue;
-    }
-    const auto divisor = division->rhs()->value().as<int64_t>();
-    const auto dtype = expression->dtype() == DataType::Index
-        ? expression->kernel()->indexType()
-        : expression->dtype();
-    if (divisor <= 0 || (dtype != DataType::Int32 && dtype != DataType::Int) ||
-        !prove::emitsSignedInteger(expression, dtype)) {
-      continue;
-    }
-    // CUDA computes (a + d - 1) / d in this width. On a defined
-    // evaluation a + d fits before the subtraction.
-    const int64_t max = dtype == DataType::Int32
-        ? std::numeric_limits<int32_t>::max()
-        : std::numeric_limits<int64_t>::max();
-    assumptions.push_back(IrBuilder::leExpr(
-        expression,
-        IrBuilder::create<Val>((max - 1) / divisor, expression->dtype())));
-  }
-  return assumptions;
-}
-
 Val* CommonScalarMap::hoistScalar(
     Val* value,
     const std::vector<kir::ForLoop*>& loops) {
   auto& lowered = *GpuLower::current();
   const auto variables = getVariableInfo(value, loops);
   auto assumptions = getAssumptions(loops);
-  const auto arithmetic = getDeviceArithmeticAssumptions(value);
-  assumptions.insert(assumptions.end(), arithmetic.begin(), arithmetic.end());
   const auto equalities = lowered.hasLaunchExtentValidations()
       ? getLogicalSizeEqualities(value->fusion())
       : std::span<Val* const>{};

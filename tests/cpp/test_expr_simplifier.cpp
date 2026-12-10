@@ -22,7 +22,6 @@
 
 #include <device_lower/output_shape_assumptions.h>
 #include <device_lower/pass/replace_size.h>
-#include <device_lower/pass/scalar_hoist.h>
 #include "device_lower/lower2device.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
@@ -1443,16 +1442,9 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsClampedPackedDivisor) {
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesCudaCeilDivBound) {
-  Fusion fusion;
-  FusionGuard fusion_guard(&fusion);
-  auto* input = makeContigTensor(1);
-  fusion.addInput(input);
-  fusion.addOutput(set(input));
-
-  GpuLower lowered(&fusion, {.index_type = PrimDataType::Int32});
-  auto* kernel = lowered.kernel();
-  FusionGuard kernel_guard(kernel);
-  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* numerator = NamedScalar::getParallelIndex(ParallelType::TIDx);
   auto* extent = IrBuilder::create<Val>(DataType::Index);
   auto* one = IrBuilder::create<Val>(1L, DataType::Index);
   auto* two = IrBuilder::create<Val>(2L, DataType::Index);
@@ -1462,15 +1454,19 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesCudaCeilDivBound) {
   auto* expected =
       IrBuilder::ltExpr(numerator, IrBuilder::mulExpr(two, divisor));
   const std::vector<Val*> assumptions = {
-      IrBuilder::geExpr(numerator, kernel->zeroVal())};
-  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
-  auto scoped_assumptions = assumptions;
-  const auto device_bounds = getDeviceArithmeticAssumptions(predicate);
-  ASSERT_EQ(device_bounds.size(), 1);
-  scoped_assumptions.insert(
-      scoped_assumptions.end(), device_bounds.begin(), device_bounds.end());
-  EXPECT_TRUE(simplifyExpr(predicate, {}, scoped_assumptions)
+      IrBuilder::geExpr(numerator, kernel.zeroVal())};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)
                   ->sameAs(simplifyExpr(expected, {}, assumptions)));
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions, /*preserve_error=*/true)
+                  ->sameAs(predicate));
+
+  auto* host_index = IrBuilder::create<Val>(DataType::Index);
+  auto* host_predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(host_index, divisor), two);
+  EXPECT_TRUE(
+      simplifyExpr(
+          host_predicate, {}, {IrBuilder::geExpr(host_index, kernel.zeroVal())})
+          ->sameAs(host_predicate));
 }
 
 TEST_F(
