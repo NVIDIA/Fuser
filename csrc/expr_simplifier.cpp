@@ -1974,16 +1974,18 @@ std::optional<ConstantBound> constantBound(
     const auto divisor = binary->rhs()->value().as<int64_t>();
     if (divisor > 0 &&
         (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv)) {
-      const auto bound = constantBound(binary->lhs(), upper, context);
-      if (bound && (op == BinaryOpType::Div || bound->value >= 0)) {
-        // Division by a positive constant is monotone. The evaluator's
-        // ceiling formula agrees with mathematical ceiling at nonnegative
-        // endpoints. Avoid forming the potentially overflowing sum
-        // bound + divisor - 1.
-        result = ConstantBound{
-            .value = bound->value / divisor +
-                (op == BinaryOpType::CeilDiv && bound->value % divisor != 0),
-            .uses_input_shape = bound->uses_input_shape};
+      result = constantBound(binary->lhs(), upper, context);
+      if (result) {
+        // Division by a positive constant is monotone. For CeilDiv, bound
+        // the signed implementation (x + d - 1) / d without overflowing
+        // at a bound that may itself lie outside its defined domain.
+        const auto limit = result->value;
+        result->value = limit / divisor;
+        if (op == BinaryOpType::CeilDiv) {
+          result->value = limit < 0
+              ? (limit + (divisor - 1)) / divisor
+              : result->value + (limit % divisor != 0);
+        }
       }
     }
   }
@@ -2015,48 +2017,35 @@ std::optional<ConstantBound> constantBound(
   return result;
 }
 
-// The caller proves rhs >= 0. If rhs <= U, the product lies in the
-// interval spanned by zero and the two endpoints of lhs's range scaled by U.
-bool isProductInRangeWithNonNegativeRhs(
-    Val* lhs,
-    Val* rhs,
-    const Context& context) {
-  const auto dtype = promoteType(lhs->dtype(), rhs->dtype());
+// A product over two integer intervals reaches its extrema at their endpoints.
+bool isPredicateProductInRange(Val* lhs, Val* rhs, const Context& context) {
+  const auto lhs_lower = constantBound(lhs, false, context);
+  const auto lhs_upper = constantBound(lhs, true, context);
   const auto rhs_lower = constantBound(rhs, false, context);
   const auto rhs_upper = constantBound(rhs, true, context);
-  if (!rhs_lower || rhs_lower->value < 0 || !rhs_upper ||
-      rhs_upper->value < rhs_lower->value) {
+  if (!lhs_lower || !lhs_upper || lhs_upper->value < lhs_lower->value ||
+      !rhs_lower || !rhs_upper || rhs_upper->value < rhs_lower->value) {
     return false;
   }
-  bool uses_input_shape =
-      rhs_lower->uses_input_shape || rhs_upper->uses_input_shape;
-  auto* multiplier = IrBuilder::create<Val>(rhs_upper->value);
-  const bool fits = [&] {
-    if (lhs->isConst()) {
-      return isProductInRange(lhs, multiplier, dtype, context);
+
+  const auto dtype = promoteType(lhs->dtype(), rhs->dtype());
+  for (const auto& rhs_bound : {rhs_lower, rhs_upper}) {
+    auto* multiplier = IrBuilder::create<Val>(rhs_bound->value);
+    for (const auto& lhs_bound : {lhs_lower, lhs_upper}) {
+      if (!isProductInRange(
+              IrBuilder::create<Val>(lhs_bound->value),
+              multiplier,
+              dtype,
+              context)) {
+        return false;
+      }
     }
-    const auto lhs_lower = constantBound(lhs, false, context);
-    const auto lhs_upper = constantBound(lhs, true, context);
-    if (!lhs_lower || !lhs_upper) {
-      return false;
-    }
-    uses_input_shape |=
-        lhs_lower->uses_input_shape || lhs_upper->uses_input_shape;
-    return isProductInRange(
-               IrBuilder::create<Val>(lhs_lower->value),
-               multiplier,
-               dtype,
-               context) &&
-        isProductInRange(
-               IrBuilder::create<Val>(lhs_upper->value),
-               multiplier,
-               dtype,
-               context);
-  }();
-  if (fits && uses_input_shape) {
+  }
+  if (lhs_lower->uses_input_shape || lhs_upper->uses_input_shape ||
+      rhs_lower->uses_input_shape || rhs_upper->uses_input_shape) {
     lhs->container()->manage(kRequiresExecutorShapeValidation, true);
   }
-  return fits;
+  return true;
 }
 
 // Check which scalar expressions codegen emits in a given signed width.
@@ -3120,7 +3109,7 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
          hasCheckedLaunchGrouping(threshold) ||
          hasCheckedLaunchGrouping(multiplier) || isFlattenedAdd(threshold) ||
          isFlattenedAdd(multiplier) ||
-         !prove::isProductInRangeWithNonNegativeRhs(
+         !prove::isPredicateProductInRange(
              threshold, multiplier, context))) {
       new_rhs =
           existingPredicateProduct(numerator, threshold, multiplier, context);

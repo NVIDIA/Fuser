@@ -1288,6 +1288,25 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesTensorSizeBound) {
           ->sameAs(expected));
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNarrowedThreshold) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* three = IrBuilder::create<Val>(3L, DataType::Index);
+  // An input extent may be negative after packing as Index32. A small
+  // upper bound for min does not bound that negative endpoint.
+  auto* threshold =
+      IrBuilder::minExpr("T0.logical_size[1]"_, kernel.oneVal());
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, three), threshold);
+  auto* simplified = simplifyExpr(
+      predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
+  auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Int);
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulWidensIndex32Product) {
   for (auto dtype : {DataType::Int32, DataType::Int}) {
     kir::Kernel kernel(FusionGuard::getCurFusion(), dtype);
