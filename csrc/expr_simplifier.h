@@ -160,15 +160,10 @@ NVF_API Val* simplifyExpr(
     std::vector<Val*> assumptions = {},
     bool preserve_error = false);
 
-class GpuLower;
-
-// Device expressions may rely on output tensors being allocated before launch.
-Val* simplifyExpr(
-    Val* value,
-    const std::list<VarInfo>& variables,
-    std::vector<Val*> assumptions,
-    bool preserve_error,
-    GpuLower* lowered);
+namespace prove {
+// Codegen may promote an inline expression independently of its IR dtype.
+bool emitsSignedInteger(Val* value, DataType expected);
+} // namespace prove
 
 // The lowered kernel relies on shapes checked by KernelExecutor.
 inline constexpr char kRequiresExecutorShapeValidation[] =

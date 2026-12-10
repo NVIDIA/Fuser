@@ -160,6 +160,7 @@ list(APPEND NVFUSER_SRCS
   ${NVFUSER_SRCS_DIR}/device_lower/analysis/tma.cpp
   ${NVFUSER_SRCS_DIR}/device_lower/analysis/trivial_broadcast.cpp
   ${NVFUSER_SRCS_DIR}/device_lower/lower2device.cpp
+  ${NVFUSER_SRCS_DIR}/device_lower/predicate_assumptions.cpp
   ${NVFUSER_SRCS_DIR}/device_lower/pass/alias_memory.cpp
   ${NVFUSER_SRCS_DIR}/device_lower/pass/allocation.cpp
   ${NVFUSER_SRCS_DIR}/device_lower/pass/circular_buffer.cpp

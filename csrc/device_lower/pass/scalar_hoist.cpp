@@ -5,13 +5,17 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 // clang-format on
+#include <device_lower/launch_range_assumptions.h>
 #include <device_lower/lower2device.h>
+#include <device_lower/output_shape_assumptions.h>
 #include <device_lower/pass/magic_zero.h>
 #include <expr_simplifier.h>
 #include <ir/utils.h>
 #include <iter_visitor.h>
 #include <kernel_ir_dispatch.h>
 #include <options.h>
+
+#include <limits>
 
 #include <device_lower/pass/scalar_hoist.h>
 
@@ -358,15 +362,95 @@ std::vector<Val*> getAssumptions(const std::vector<kir::ForLoop*>& loops) {
 
 } // namespace
 
+std::vector<Val*> getDeviceArithmeticAssumptions(Val* value) {
+  if (!value->container()->isA<kir::Kernel>()) {
+    return {};
+  }
+  std::vector<Val*> assumptions;
+  std::vector<Val*> pending{value};
+  std::unordered_set<Val*> visited;
+  while (!pending.empty()) {
+    auto* expression = pending.back();
+    pending.pop_back();
+    if (!expression->isScalar() || !visited.insert(expression).second ||
+        expression->definition() == nullptr) {
+      continue;
+    }
+    auto* definition = expression->definition();
+    pending.insert(
+        pending.end(),
+        definition->inputs().begin(),
+        definition->inputs().end());
+    auto* division = dynamic_cast<BinaryOp*>(definition);
+    if (division == nullptr ||
+        division->getBinaryOpType() != BinaryOpType::CeilDiv ||
+        !division->rhs()->isConstInt() ||
+        isUnsignedIntegralType(division->rhs()->dtype())) {
+      continue;
+    }
+    const auto divisor = division->rhs()->value().as<int64_t>();
+    const auto dtype = expression->dtype() == DataType::Index
+        ? expression->kernel()->indexType()
+        : expression->dtype();
+    if (divisor <= 0 || (dtype != DataType::Int32 && dtype != DataType::Int) ||
+        !prove::emitsSignedInteger(expression, dtype)) {
+      continue;
+    }
+    // CUDA computes (a + d - 1) / d in this width. On a defined
+    // evaluation a + d fits before the subtraction.
+    const int64_t max = dtype == DataType::Int32
+        ? std::numeric_limits<int32_t>::max()
+        : std::numeric_limits<int64_t>::max();
+    assumptions.push_back(IrBuilder::leExpr(
+        expression,
+        IrBuilder::create<Val>((max - 1) / divisor, expression->dtype())));
+  }
+  return assumptions;
+}
+
 Val* CommonScalarMap::hoistScalar(
     Val* value,
     const std::vector<kir::ForLoop*>& loops) {
-  value = simplifyExpr(
-      value,
-      getVariableInfo(value, loops),
-      getAssumptions(loops),
-      /*preserve_error=*/false,
-      GpuLower::current());
+  auto& lowered = *GpuLower::current();
+  const auto variables = getVariableInfo(value, loops);
+  auto assumptions = getAssumptions(loops);
+  const auto arithmetic = getDeviceArithmeticAssumptions(value);
+  assumptions.insert(assumptions.end(), arithmetic.begin(), arithmetic.end());
+  const auto equalities = getLogicalSizeEqualities(value->fusion());
+  assumptions.insert(assumptions.end(), equalities.begin(), equalities.end());
+  if (!equalities.empty()) {
+    value->fusion()->manage(kRequiresExecutorShapeValidation, true);
+  }
+
+  auto* simplified = simplifyExpr(value, variables, assumptions);
+  const auto useAssumptions = [&](const std::vector<Val*>& facts) {
+    const auto previous_size = assumptions.size();
+    assumptions.insert(assumptions.end(), facts.begin(), facts.end());
+    auto* candidate = simplifyExpr(value, variables, assumptions);
+    if (candidate->sameAs(simplified)) {
+      assumptions.resize(previous_size);
+      return false;
+    }
+    simplified = candidate;
+    return true;
+  };
+  // Register the host checks in lowering only if the scoped facts change
+  // the result. A proof can remove its own witness by folding a predicate.
+  for (const auto& packet :
+       getOutputShapeAssumptions(lowered, value, simplified, assumptions)) {
+    if (useAssumptions(packet.assumptions)) {
+      lowered.requireMaterializedOutputShape(packet.output_index, packet.shape);
+    }
+  }
+  for (const auto& packet :
+       getLaunchRangeAssumptions(lowered, value, simplified)) {
+    if (useAssumptions(packet.assumptions)) {
+      for (auto* check : packet.launch_checks) {
+        lowered.requireLaunchExtent(check);
+      }
+    }
+  }
+  value = simplified;
   std::vector<Val*> seen_subexprs;
   return hoistScalarImpl(
              value,

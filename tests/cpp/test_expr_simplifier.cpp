@@ -20,6 +20,8 @@
 
 #include <gtest/gtest.h>
 
+#include <device_lower/output_shape_assumptions.h>
+#include <device_lower/pass/scalar_hoist.h>
 #include "device_lower/lower2device.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
@@ -1366,13 +1368,24 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
       IrBuilder::gtExpr(threshold, kernel->zeroVal())};
 
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
-  auto* simplified = simplifyExpr(predicate, {}, assumptions, false, &lowered);
+  const auto packets =
+      getOutputShapeAssumptions(lowered, predicate, predicate, assumptions);
+  ASSERT_EQ(packets.size(), 1);
+  auto scoped_assumptions = assumptions;
+  const auto& packet = packets.front();
+  scoped_assumptions.insert(
+      scoped_assumptions.end(),
+      packet.assumptions.begin(),
+      packet.assumptions.end());
+  auto* simplified = simplifyExpr(predicate, {}, scoped_assumptions);
   auto* comparison = simplified->definition()->as<BinaryOp>();
   EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
   EXPECT_EQ(
       comparison->rhs()->definition()->as<BinaryOp>()->getBinaryOpType(),
       BinaryOpType::Mul);
 
+  EXPECT_TRUE(lowered.validations().empty());
+  lowered.requireMaterializedOutputShape(packet.output_index, packet.shape);
   const auto& validations = lowered.validations();
   ASSERT_EQ(validations.size(), 1);
   const auto fits = [&](int64_t first_size, int64_t second_size) {
@@ -1428,7 +1441,12 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesCudaCeilDivBound) {
   const std::vector<Val*> assumptions = {
       IrBuilder::geExpr(numerator, kernel->zeroVal())};
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
-  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions, false, &lowered)
+  auto scoped_assumptions = assumptions;
+  const auto device_bounds = getDeviceArithmeticAssumptions(predicate);
+  ASSERT_EQ(device_bounds.size(), 1);
+  scoped_assumptions.insert(
+      scoped_assumptions.end(), device_bounds.begin(), device_bounds.end());
+  EXPECT_TRUE(simplifyExpr(predicate, {}, scoped_assumptions)
                   ->sameAs(simplifyExpr(expected, {}, assumptions)));
 }
 
