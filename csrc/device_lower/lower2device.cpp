@@ -6,6 +6,7 @@
  */
 // clang-format on
 #include <device_lower/lower2device.h>
+#include <device_lower/output_shape_assumptions.h>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <debug.h>
@@ -613,6 +614,172 @@ void GpuLower::requireMaterializedOutputShape(
   // when multiplying the remaining extents would overflow.
   validations_.emplace_back(fits, message);
   fusion_->manage(kRequiresExecutorShapeValidation, true);
+}
+
+namespace {
+
+bool isNativeShapeInteger(Val* value) {
+  return value->isIntegralScalar() &&
+      (value->dtype() == DataType::Index || value->dtype() == DataType::Int);
+}
+
+void collectShapeProductFactors(Val* value, std::vector<Val*>& factors) {
+  if (isNativeShapeInteger(value)) {
+    if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+        binary != nullptr && binary->getBinaryOpType() == BinaryOpType::Mul) {
+      collectShapeProductFactors(binary->lhs(), factors);
+      collectShapeProductFactors(binary->rhs(), factors);
+      return;
+    }
+    if (auto* flat = dynamic_cast<assoc_comm::FlattenedAssocCommOp*>(
+            value->definition());
+        flat != nullptr && flat->getOpType() == BinaryOpType::Mul) {
+      for (auto* input : flat->inputs()) {
+        collectShapeProductFactors(input, factors);
+      }
+      return;
+    }
+  }
+  factors.push_back(value);
+}
+
+// The matched operand does not exceed the output axis, and it is zero when
+// the axis is zero. Keep only width-preserving operations on native sizes.
+Val* shapeProductOperand(Val* value) {
+  if (auto* cast = dynamic_cast<UnaryOp*>(value->definition());
+      cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast &&
+      isNativeShapeInteger(cast->in())) {
+    return cast->in();
+  }
+  auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+  if (binary != nullptr &&
+      (binary->getBinaryOpType() == BinaryOpType::Div ||
+       binary->getBinaryOpType() == BinaryOpType::CeilDiv) &&
+      isNativeShapeInteger(binary->lhs()) &&
+      isNativeShapeInteger(binary->rhs()) && binary->rhs()->isConst() &&
+      binary->rhs()->value().as<int64_t>() > 0) {
+    return binary->lhs();
+  }
+  return nullptr;
+}
+
+bool isBoundedByOutputVolume(
+    std::span<Val* const> factors,
+    std::span<Val* const> shape,
+    std::span<Val* const> assumptions) {
+  if (factors.size() > shape.size()) {
+    return false;
+  }
+  std::vector<bool> used(shape.size(), false);
+  for (auto* factor : factors) {
+    bool matched = false;
+    for (auto* operand = factor;
+         operand != nullptr && isNativeShapeInteger(operand) && !matched;
+         operand = shapeProductOperand(operand)) {
+      for (const auto& [axis, extent] : enumerate(shape)) {
+        if (!used[axis] && operand->sameAs(extent)) {
+          used[axis] = true;
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      return false;
+    }
+  }
+
+  // A zero omitted axis cannot bound the product. For more than two factors,
+  // any zero axis could hide overflow of an earlier multiplication.
+  for (const auto& [axis, extent] : enumerate(shape)) {
+    if ((factors.size() > 2 || !used[axis]) &&
+        !simplifyExpr(
+             IrBuilder::gtExpr(extent, extent->fusion()->zeroVal()),
+             {},
+             {assumptions.begin(), assumptions.end()},
+             /*preserve_error=*/true)
+             ->isTrue()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<std::pair<Val*, Val*>> getShapePredicateOperands(Val* value) {
+  const auto* comparison = dynamic_cast<BinaryOp*>(value->definition());
+  if (comparison == nullptr ||
+      (comparison->getBinaryOpType() != BinaryOpType::LT &&
+       comparison->getBinaryOpType() != BinaryOpType::GT)) {
+    return std::nullopt;
+  }
+  const bool less_than = comparison->getBinaryOpType() == BinaryOpType::LT;
+  auto* threshold = less_than ? comparison->rhs() : comparison->lhs();
+  auto* quotient = less_than ? comparison->lhs() : comparison->rhs();
+  const auto* div = dynamic_cast<BinaryOp*>(quotient->definition());
+  if (div == nullptr || div->getBinaryOpType() != BinaryOpType::Div ||
+      !isNativeShapeInteger(threshold) || !isNativeShapeInteger(div->rhs()) ||
+      threshold->isOne() || div->rhs()->isOne() ||
+      (threshold->isConstScalar() && div->rhs()->isConstScalar())) {
+    return std::nullopt;
+  }
+  return std::pair{threshold, div->rhs()};
+}
+
+} // namespace
+
+std::vector<OutputShapeAssumptions> getOutputShapeAssumptions(
+    GpuLower& lowered,
+    Val* original,
+    Val* simplified,
+    std::span<Val* const> assumptions) {
+  if (lowered.indexType() != PrimDataType::Int ||
+      isOptionEnabled(EnableOption::HostIrJit)) {
+    return {};
+  }
+  std::vector<OutputShapeAssumptions> candidates;
+  std::vector<Val*> pending{simplified, original};
+  std::unordered_set<Val*> visited;
+  std::vector<std::pair<Val*, Val*>> products;
+  while (!pending.empty()) {
+    auto* value = pending.back();
+    pending.pop_back();
+    if (!value->isScalar() || !visited.insert(value).second) {
+      continue;
+    }
+    if (const auto operands = getShapePredicateOperands(value)) {
+      products.push_back(*operands);
+    }
+    if (auto* def = value->definition()) {
+      pending.insert(pending.end(), def->inputs().begin(), def->inputs().end());
+    }
+  }
+  if (products.empty()) {
+    return {};
+  }
+  for (auto i : arange(lowered.kernel()->outputs().size())) {
+    auto shape = lowered.getMaterializedOutputShape(i);
+    if (shape.empty()) {
+      continue;
+    }
+    std::vector<Val*> bounds;
+    for (const auto& [threshold, divisor] : products) {
+      std::vector<Val*> factors;
+      collectShapeProductFactors(threshold, factors);
+      collectShapeProductFactors(divisor, factors);
+      if (!isBoundedByOutputVolume(factors, shape, assumptions)) {
+        continue;
+      }
+      auto* product = IrBuilder::mulExpr(threshold, divisor);
+      auto* zero = lowered.kernel()->zeroVal();
+      auto* max = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
+      bounds.push_back(IrBuilder::geExpr(product, zero));
+      bounds.push_back(IrBuilder::leExpr(product, max));
+    }
+    if (!bounds.empty()) {
+      candidates.push_back({i, std::move(shape), std::move(bounds)});
+    }
+  }
+  return candidates;
 }
 
 void GpuLower::enableLaunchExtentValidations() {

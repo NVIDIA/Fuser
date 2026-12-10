@@ -20,6 +20,7 @@
 #include "codegen.h"
 #include "device_lower/analysis/divisible_split.h"
 #include "device_lower/lower2device.h"
+#include "device_lower/output_shape_assumptions.h"
 #include "disjoint_set.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
@@ -1229,6 +1230,39 @@ TEST_F(ReshapeTest, ReshapeVectorize) {
       NVF_CHECK(hasVectorization(c));
     }
   }
+}
+
+TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
+  EnableOptionsGuard enable_options;
+  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+  Fusion fusion;
+  FusionGuard guard(&fusion);
+  auto* first = makeContigTensor(1);
+  auto* second = makeContigTensor(1);
+  fusion.addInput(first);
+  fusion.addInput(second);
+  fusion.addOutput(add(first, second));
+
+  GpuLower native(&fusion, {.index_type = PrimDataType::Int});
+  auto* kernel = native.kernel();
+  {
+    FusionGuard kernel_guard(kernel);
+    const auto aliases = getLogicalSizeEqualities(kernel);
+    ASSERT_EQ(aliases.size(), 1);
+    auto* equality = aliases.front()->definition()->as<BinaryOp>();
+    EXPECT_EQ(equality->getBinaryOpType(), BinaryOpType::Eq);
+    const auto raw_size = [&](size_t input) {
+      auto* tv = kernel->inputs().at(input)->as<TensorView>();
+      return IrBuilder::getItemExpr(
+          IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
+          0L);
+    };
+    EXPECT_TRUE(equality->lhs()->sameAs(raw_size(1)));
+    EXPECT_TRUE(equality->rhs()->sameAs(raw_size(0)));
+  }
+
+  GpuLower packed(&fusion, {.index_type = PrimDataType::Int32});
+  EXPECT_TRUE(getLogicalSizeEqualities(packed.kernel()).empty());
 }
 
 TEST_F(ReshapeTest, ExpandFlatten) {
