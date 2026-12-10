@@ -1981,8 +1981,11 @@ std::optional<ConstantBound> constantBound(
              !isUnsignedIntegralType(binary->rhs()->dtype())) {
     const auto op = binary->getBinaryOpType();
     const auto divisor = binary->rhs()->value().as<int64_t>();
+    const auto dtype = resolveIndexDtype(value->dtype(), value->container());
     if (divisor > 0 &&
-        (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv)) {
+        (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv) &&
+        // A mixed-width result can narrow when scalar hoisting stores it.
+        (dtype != DataType::Int32 || emitsSignedInteger(value, dtype))) {
       result = constantBound(binary->lhs(), upper, context);
       if (result) {
         // Division by a positive constant is monotone. For CeilDiv, bound
