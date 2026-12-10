@@ -1427,32 +1427,33 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsClampedPackedDivisor) {
                   ->sameAs(simplifyExpr(expected, {}, assumptions)));
 }
 
-TEST_F(ExprSimplifierTest, PredicateDivToMulUsesCudaCeilDivBound) {
-  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
-  FusionGuard guard(&kernel);
-  auto* numerator = NamedScalar::getParallelIndex(ParallelType::TIDx);
-  auto* extent = IrBuilder::create<Val>(DataType::Index);
-  auto* one = IrBuilder::create<Val>(1L, DataType::Index);
-  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
-  auto* divisor = IrBuilder::maxExpr(IrBuilder::ceilDivExpr(extent, two), one);
-  auto* predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), two);
-  auto* expected =
-      IrBuilder::ltExpr(numerator, IrBuilder::mulExpr(two, divisor));
-  const std::vector<Val*> assumptions = {
-      IrBuilder::geExpr(numerator, kernel.zeroVal())};
-  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)
-                  ->sameAs(simplifyExpr(expected, {}, assumptions)));
-  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions, /*preserve_error=*/true)
-                  ->sameAs(predicate));
+TEST_F(ExprSimplifierTest, PredicateDivToMulChecksCeilDivProductBound) {
+  for (auto dtype : {DataType::Int32, DataType::Int}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), dtype);
+    FusionGuard guard(&kernel);
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    auto* extent = IrBuilder::create<Val>(DataType::Index);
+    auto* one = IrBuilder::create<Val>(1L, DataType::Index);
+    auto* two = IrBuilder::create<Val>(2L, DataType::Index);
+    auto* divisor =
+        IrBuilder::maxExpr(IrBuilder::ceilDivExpr(extent, two), one);
+    auto* predicate =
+        IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), two);
+    auto* expected =
+        IrBuilder::ltExpr(numerator, IrBuilder::mulExpr(two, divisor));
 
-  auto* host_index = IrBuilder::create<Val>(DataType::Index);
-  auto* host_predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(host_index, divisor), two);
-  EXPECT_TRUE(
-      simplifyExpr(
-          host_predicate, {}, {IrBuilder::geExpr(host_index, kernel.zeroVal())})
-          ->sameAs(host_predicate));
+    const int64_t max = dtype == DataType::Int32
+        ? std::numeric_limits<int32_t>::max()
+        : std::numeric_limits<int64_t>::max();
+    std::vector<Val*> assumptions = {
+        IrBuilder::geExpr(numerator, kernel.zeroVal()),
+        IrBuilder::leExpr(extent, IrBuilder::create<Val>(max - 1))};
+    EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)
+                    ->sameAs(simplifyExpr(expected, {}, assumptions)));
+
+    assumptions.back() = IrBuilder::leExpr(extent, IrBuilder::create<Val>(max));
+    EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+  }
 }
 
 TEST_F(
@@ -1484,7 +1485,7 @@ TEST_F(
   constexpr int64_t min = std::numeric_limits<int32_t>::min();
   constexpr int64_t max = std::numeric_limits<int32_t>::max();
   for (int64_t size : {min, -12L, 9L, max - 4}) {
-    const auto product = 3 * ((size + 3) / 4);
+    const auto product = 3 * (size / 4 + (size % 4 > 0));
     ExpressionEvaluator literal_evaluator;
     literal_evaluator.bind(packed, size);
     EXPECT_EQ(

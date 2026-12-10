@@ -16,7 +16,6 @@
 #include <ir/cloner.h>
 #include <ir/iostream.h>
 #include <ir/utils.h>
-#include <iter_visitor.h>
 #include <kernel.h>
 #include <multidevice/utils.h>
 #include <options.h>
@@ -182,12 +181,10 @@ class Context {
   Context() = default;
 
   Context(
-      Val* original_expression,
       const std::list<VarInfo>& variables,
       std::vector<Val*> assumptions,
       bool preserve_error)
-      : original_expression_(original_expression),
-        preserve_error_(preserve_error) {
+      : preserve_error_(preserve_error) {
     var_order_.reserve(variables.size());
     var_set_.reserve(variables.size());
     less_than_.reserve(assumptions.size());
@@ -263,10 +260,6 @@ class Context {
 
   const std::unordered_set<Val*>& variableSet() const {
     return var_set_;
-  }
-
-  Val* originalExpression() const {
-    return original_expression_;
   }
 
   bool preserveError() const {
@@ -497,7 +490,6 @@ class Context {
   }
 
  private:
-  Val* original_expression_ = nullptr;
   bool preserve_error_ = false;
   std::vector<Val*> var_order_;
   std::unordered_set<Val*> var_set_;
@@ -2156,37 +2148,9 @@ struct ConstantBound {
   bool uses_input_shape = false;
 };
 
-// A physical CUDA index identifies a device computation. CUDA launch
-// dimensions alone can also occur in host expressions.
-bool dependsOnCudaIndex(Val* value) {
-  std::vector<Val*> pending{value};
-  std::unordered_set<Val*> visited;
-  while (!pending.empty()) {
-    auto* operand = pending.back();
-    pending.pop_back();
-    if (!operand->isIntegralScalar() || !visited.insert(operand).second) {
-      continue;
-    }
-    if (auto* named = dynamic_cast<NamedScalar*>(operand);
-        named != nullptr && named->getParallelIndex().has_value()) {
-      return true;
-    }
-    // An index in a conditional arm need not be evaluated.
-    auto* definition = operand->definition();
-    if (definition != nullptr && !definition->isA<TernaryOp>()) {
-      pending.insert(
-          pending.end(),
-          definition->inputs().begin(),
-          definition->inputs().end());
-    }
-  }
-  return false;
-}
-
 struct ConstantBoundOptions {
   bool use_equivalent_bounds = true;
   bool use_inherited_axioms = true;
-  Val* predicate_numerator = nullptr;
 };
 
 // Find an inclusive bound and record whether proving it used input shape
@@ -2270,32 +2234,12 @@ std::optional<ConstantBound> constantBound(
         (dtype != DataType::Int32 || emitsSignedInteger(value, dtype))) {
       result = constantBound(binary->lhs(), upper, context, options);
       if (result) {
-        // Division by a positive constant is monotone. For CeilDiv, bound
-        // the signed implementation (x + d - 1) / d without overflowing
-        // at a bound that may itself lie outside its defined domain.
+        // Division by a positive constant is monotone. The mathematical
+        // ceiling is the truncated quotient plus one for a positive remainder.
         const auto limit = result->value;
         result->value = limit / divisor;
-        if (op == BinaryOpType::CeilDiv) {
-          result->value = limit < 0 ? (limit + (divisor - 1)) / divisor
-                                    : result->value + (limit % divisor != 0);
-        }
-      }
-      // The existing CUDA operation computes (a + d - 1) / d. On defined
-      // evaluations the addition fits and the dividend is at most MAX - 1.
-      if (upper && op == BinaryOpType::CeilDiv &&
-          options.predicate_numerator != nullptr && !context.preserveError() &&
-          value->container()->isA<kir::Kernel>() &&
-          (dtype == DataType::Int32 || dtype == DataType::Int) &&
-          emitsSignedInteger(value, dtype) &&
-          dependsOnCudaIndex(options.predicate_numerator) &&
-          DependencyCheck::isDependencyOf(
-              value, context.originalExpression())) {
-        const int64_t max = dtype == DataType::Int32
-            ? std::numeric_limits<int32_t>::max()
-            : std::numeric_limits<int64_t>::max();
-        const auto upper_bound = (max - 1) / divisor;
-        if (!result || upper_bound <= result->value) {
-          result = ConstantBound{upper_bound};
+        if (op == BinaryOpType::CeilDiv && limit % divisor > 0) {
+          ++result->value;
         }
       }
     }
@@ -2367,16 +2311,14 @@ std::optional<ConstantBound> constantBound(
 
 // A product over two integer intervals reaches its extrema at their endpoints.
 bool isPredicateProductInRange(
-    Val* numerator,
     Val* lhs,
     Val* rhs,
     DataType dtype,
     const Context& context) {
-  const ConstantBoundOptions options{.predicate_numerator = numerator};
   const auto lhs_lower = constantBound(lhs, false, context);
-  const auto lhs_upper = constantBound(lhs, true, context, options);
+  const auto lhs_upper = constantBound(lhs, true, context);
   const auto rhs_lower = constantBound(rhs, false, context);
-  const auto rhs_upper = constantBound(rhs, true, context, options);
+  const auto rhs_upper = constantBound(rhs, true, context);
   if (!lhs_lower || !lhs_upper || lhs_upper->value < lhs_lower->value ||
       !rhs_lower || !rhs_upper || rhs_upper->value < rhs_lower->value) {
     return false;
@@ -2411,19 +2353,17 @@ bool isPredicateProductInRange(
 // Bound every partial product after reassociation. A zero factor contributes
 // one to the magnitude so it cannot hide overflow in an earlier product.
 bool arePartialProductsInRange(
-    Val* numerator,
     std::span<Val* const> factors,
     DataType dtype,
     const Context& context) {
   const int64_t max = dtype == DataType::Int
       ? std::numeric_limits<int64_t>::max()
       : std::numeric_limits<int32_t>::max();
-  const ConstantBoundOptions options{.predicate_numerator = numerator};
   bool uses_input_shape = false;
   int64_t magnitude_product = 1;
   for (auto* factor : factors) {
     const auto lower = constantBound(factor, false, context);
-    const auto upper = constantBound(factor, true, context, options);
+    const auto upper = constantBound(factor, true, context);
     const auto limit = max / magnitude_product;
     if (!lower || !upper || upper->value < lower->value ||
         lower->value < -limit || upper->value > limit) {
@@ -3129,7 +3069,6 @@ Val* matchingRemainderProduct(
 }
 
 Val* boundedPredicateProduct(
-    Val* numerator,
     Val* threshold,
     Val* denominator,
     DataType dtype,
@@ -3159,8 +3098,7 @@ Val* boundedPredicateProduct(
       })) {
     return prove::productFromAssumptions(factors, dtype, context);
   }
-  if (grouped &&
-      prove::arePartialProductsInRange(numerator, factors, dtype, context)) {
+  if (grouped && prove::arePartialProductsInRange(factors, dtype, context)) {
     return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
   }
   // The checked tensor volume and launch limits here establish an Int64
@@ -3288,8 +3226,7 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
         context,
         {.use_inherited_axioms = false});
     if (!threshold_lower || threshold_lower->value <= 0 ||
-        !prove::isPredicateProductInRange(
-            numerator, rhs, denominator, dtype, context)) {
+        !prove::isPredicateProductInRange(rhs, denominator, dtype, context)) {
       return value;
     }
     // For integer D > 0, trunc(i / d) < D iff the real quotient is < D.
@@ -3308,16 +3245,14 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   Val* new_rhs = nullptr;
   if (!rhs->isOne() && !denominator->isOne() &&
       (grouped ||
-       !prove::isPredicateProductInRange(
-           numerator, rhs, denominator, dtype, context))) {
+       !prove::isPredicateProductInRange(rhs, denominator, dtype, context))) {
     if (proven_nonnegative(
             rhs, packed_index && prove::hasNarrowTensorMetadata(rhs))) {
       // The original remainder already evaluates this exact product.
       new_rhs = matchingRemainderProduct(numerator, rhs, denominator, context);
     }
     if (new_rhs == nullptr) {
-      new_rhs =
-          boundedPredicateProduct(numerator, rhs, denominator, dtype, context);
+      new_rhs = boundedPredicateProduct(rhs, denominator, dtype, context);
     }
     if (new_rhs == nullptr) {
       return value;
@@ -4022,8 +3957,7 @@ Val* simplifyExpr(
     std::vector<Val*> assumptions,
     bool preserve_error) {
   FusionGuard fg(value->fusion());
-  const Context context(
-      value, variables, std::move(assumptions), preserve_error);
+  const Context context(variables, std::move(assumptions), preserve_error);
   auto logger = debug_print::createLogger(value);
 
   // nullptr -> disable nothing

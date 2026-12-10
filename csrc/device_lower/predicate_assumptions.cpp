@@ -360,14 +360,23 @@ Val* checkLaunchExpression(
     return nullptr;
   }
   const auto operand = rhs->value().as<int64_t>();
-  if (op == BinaryOpType::CeilDiv && operand == 0) {
+  if (op == BinaryOpType::Add) {
+    const auto limit = std::numeric_limits<int64_t>::max() - operand;
+    checks.push_back(IrBuilder::leExpr(lhs, IrBuilder::create<Val>(limit)));
+    return IrBuilder::addExpr(lhs, rhs);
+  }
+  if (operand <= 0) {
     return nullptr;
   }
-  // The evaluator computes ceilDiv as (lhs + rhs - 1) / rhs.
-  const auto limit = std::numeric_limits<int64_t>::max() - operand;
-  checks.push_back(IrBuilder::leExpr(lhs, IrBuilder::create<Val>(limit)));
-  return op == BinaryOpType::Add ? IrBuilder::addExpr(lhs, rhs)
-                                 : IrBuilder::ceilDivExpr(lhs, rhs);
+  // For a nonnegative shape and a positive tile, the ceiling is the
+  // quotient plus one when the remainder is nonzero. Both terms and their
+  // sum are representable, so the guard can use this mathematical value.
+  auto* remainder = IrBuilder::modExpr(lhs, rhs);
+  auto* zero = lhs->container()->zeroVal(remainder->dtype());
+  auto* one = lhs->container()->oneVal(remainder->dtype());
+  auto* round_up =
+      IrBuilder::whereExpr(IrBuilder::neExpr(remainder, zero), one, zero);
+  return IrBuilder::addExpr(IrBuilder::divExpr(lhs, rhs), round_up);
 }
 
 // A comparison can expose its division only after algebraic simplification.
@@ -454,7 +463,7 @@ void appendLaunchAssumptions(
   auto* product = extent;
   // The x-axis launch limit also bounds the smaller y and z grids.
   int64_t limit = LaunchParams::kMaxGridDimX;
-  int64_t largest_tile = 0;
+  // ceil(x / d) <= n implies x <= n * d for positive d.
   while (auto* tile = getBinary(product, BinaryOpType::CeilDiv)) {
     const auto bound = launchTileUpperBound(tile->rhs());
     if (!isSignedScalar(tile->lhs()) || !bound || *bound <= 0 ||
@@ -462,14 +471,10 @@ void appendLaunchAssumptions(
       return;
     }
     limit *= *bound;
-    largest_tile = std::max(largest_tile, *bound);
     product = tile->lhs();
   }
-  // Each positive ceiling division does not increase its nonnegative input.
-  // The largest possible original numerator therefore protects all of the
-  // evaluator's (numerator + divisor - 1) additions.
   auto* mul = getBinary(product, BinaryOpType::Mul);
-  if (mul == nullptr || limit > max - largest_tile) {
+  if (mul == nullptr) {
     return;
   }
 
