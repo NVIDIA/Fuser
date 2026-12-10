@@ -2404,9 +2404,8 @@ Val* volumeFactorOperand(Val* factor) {
 bool isProductBoundedByShapeVolume(
     std::span<Val* const> factors,
     std::span<Val* const> shape,
-    int64_t volume_limit,
     const Context& context) {
-  if (factors.size() > shape.size() || volume_limit < 0) {
+  if (factors.size() > shape.size()) {
     return false;
   }
   std::vector<bool> used_axis(shape.size(), false);
@@ -2445,23 +2444,23 @@ bool isProductBoundedByShapeVolume(
   return !may_be_empty || factors.size() <= 2;
 }
 
-bool isProductBoundedByInputShapeVolume(
+// Identify a single executor input whose distinct axes supply the factors.
+std::vector<Val*> getInputShape(
     std::span<Val* const> factors,
-    const Context& context) {
+    PrimDataType index_type) {
   if (!kHasCheckedTensorNumel) {
-    return false;
+    return {};
   }
   TensorView* tensor = nullptr;
   Val* logical_sizes = nullptr;
   std::vector<Val*> shape;
-  for (auto* factor : factors) {
-    auto* operand = factor;
+  for (auto* operand : factors) {
     while (auto* input = volumeFactorOperand(operand)) {
       operand = input;
     }
-    auto extent = inputTensorExtent(operand);
+    const auto extent = inputTensorExtent(operand, index_type);
     if (!extent || (tensor != nullptr && tensor != extent->tensor)) {
-      return false;
+      return {};
     }
     if (tensor == nullptr) {
       tensor = extent->tensor;
@@ -2470,24 +2469,26 @@ bool isProductBoundedByInputShapeVolume(
           TensorDomain::noReductions(tensor->getLogicalDomain()).size());
     }
     if (shape[extent->axis] != nullptr) {
-      return false;
+      return {};
     }
     shape[extent->axis] = operand;
   }
-  if (tensor == nullptr) {
-    return false;
-  }
-
-  for (const auto axis : arange(shape.size())) {
+  for (auto axis : arange(shape.size())) {
     if (shape[axis] == nullptr) {
       shape[axis] = IrBuilder::getItemExpr(logical_sizes, (int64_t)axis);
     }
   }
-  if (!isProductBoundedByShapeVolume(
-          factors, shape, std::numeric_limits<int64_t>::max(), context)) {
+  return shape;
+}
+
+bool isProductBoundedByInputShapeVolume(
+    std::span<Val* const> factors,
+    const Context& context) {
+  const auto shape = getInputShape(factors, PrimDataType::Int);
+  if (shape.empty() || !isProductBoundedByShapeVolume(factors, shape, context)) {
     return false;
   }
-  tensor->container()->manage(kRequiresExecutorShapeValidation, true);
+  factors.front()->container()->manage(kRequiresExecutorShapeValidation, true);
   return true;
 }
 
@@ -2498,30 +2499,12 @@ bool isProductBoundedByInputShapeVolume(
 // magnitudes fits int64_t before multiplication by the zero factor.
 bool isProductOfNarrowInputAxes(std::span<Val* const> factors) {
   constexpr size_t rank = 3;
-  if (!kHasCheckedTensorNumel || factors.size() != rank) {
-    return false;
-  }
-  TensorView* tensor = nullptr;
-  std::array<bool, rank> used{};
-  for (auto* factor : factors) {
-    if (!emitsSignedInteger(factor, DataType::Int32) &&
-        !emitsSignedInteger(factor, DataType::Int)) {
-      return false;
-    }
-    while (auto* operand = volumeFactorOperand(factor)) {
-      factor = operand;
-    }
-    const auto extent = inputTensorExtent(factor, PrimDataType::Int32);
-    if (!extent || (tensor != nullptr && extent->tensor != tensor) ||
-        TensorDomain::noReductions(extent->tensor->getLogicalDomain()).size() !=
-            rank ||
-        used.at(extent->axis)) {
-      return false;
-    }
-    tensor = extent->tensor;
-    used.at(extent->axis) = true;
-  }
-  return true;
+  return factors.size() == rank &&
+      std::ranges::all_of(factors, [](Val* factor) {
+        return emitsSignedInteger(factor, DataType::Int32) ||
+            emitsSignedInteger(factor, DataType::Int);
+      }) &&
+      getInputShape(factors, PrimDataType::Int32).size() == rank;
 }
 
 bool isProductBoundedByOutputShapeVolume(
@@ -2533,8 +2516,7 @@ bool isProductBoundedByOutputShapeVolume(
   }
   for (auto i : arange(lowered->kernel()->outputs().size())) {
     const auto shape = lowered->getMaterializedOutputShape(i);
-    if (isProductBoundedByShapeVolume(
-            factors, shape, std::numeric_limits<int64_t>::max(), context)) {
+    if (isProductBoundedByShapeVolume(factors, shape, context)) {
       lowered->requireMaterializedOutputShape(i, shape);
       return true;
     }
