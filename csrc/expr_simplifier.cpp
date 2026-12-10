@@ -373,22 +373,27 @@ std::unordered_set<Val*> getSubexprDependency(
 
 const std::string kCheckedLaunchProducts = "checked_launch_products";
 
-bool hasCheckedLaunchGrouping(Val* value) {
-  auto* fusion = value->container();
+std::vector<Val*>* checkedLaunchProducts(Fusion* fusion) {
   if (!fusion->isA<kir::Kernel>() ||
       !fusion->hasManaged(kCheckedLaunchProducts)) {
-    return false;
+    return nullptr;
   }
-  const auto& checked =
-      fusion->getManaged<std::vector<Val*>>(kCheckedLaunchProducts);
-  return std::ranges::find(checked, value) != checked.end();
+  return &fusion->getManaged<std::vector<Val*>>(kCheckedLaunchProducts);
 }
 
-// Apply `rule` to `value`, if `rule` returns a new `Val*` to replace `value`,
-// then return that new `Val*`, otherwise recursively goes down to its inputs.
-Val* recurseDown(Val* value, std::function<Val*(Val*)> rule) {
+bool hasCheckedLaunchGrouping(Val* value, const std::vector<Val*>* products) {
+  return products != nullptr &&
+      std::ranges::find(*products, value) != products->end();
+}
+
+// A rule that creates a replacement returns it without visiting the new
+// subtree. Later traversals see any newly checked launch products.
+Val* recurseDown(
+    Val* value,
+    const std::function<Val*(Val*)>& rule,
+    const std::vector<Val*>* products) {
   if (value->isOneOf<TensorView, kir::TensorIndex>() ||
-      hasCheckedLaunchGrouping(value)) {
+      hasCheckedLaunchGrouping(value, products)) {
     return value;
   }
   auto transformed = rule(value);
@@ -404,7 +409,7 @@ Val* recurseDown(Val* value, std::function<Val*(Val*)> rule) {
   std::vector<Val*> new_inputs;
   new_inputs.reserve(def->inputs().size());
   for (auto v : def->inputs()) {
-    new_inputs.emplace_back(recurseDown(v, rule));
+    new_inputs.emplace_back(recurseDown(v, rule, products));
     if (new_inputs.back() != v) {
       changed = true;
     }
@@ -419,6 +424,10 @@ Val* recurseDown(Val* value, std::function<Val*(Val*)> rule) {
   create_fn(
       def->container(), std::move(new_inputs), {output}, def->attributes());
   return output;
+}
+
+Val* recurseDown(Val* value, const std::function<Val*(Val*)>& rule) {
+  return recurseDown(value, rule, checkedLaunchProducts(value->container()));
 }
 
 inline RegisterType promoteRegisterType(RegisterType t1, RegisterType t2) {
@@ -2115,15 +2124,6 @@ Val* boundLaunchFactor(Val* value) {
   return bound->sameAs(value) ? bound : nullptr;
 }
 
-bool isLaunchProduct(Val* value, Val* lhs, Val* rhs) {
-  auto* multiply = dynamic_cast<BinaryOp*>(value->definition());
-  if (multiply == nullptr || multiply->getBinaryOpType() != BinaryOpType::Mul) {
-    return false;
-  }
-  return (multiply->lhs()->sameAs(lhs) && multiply->rhs()->sameAs(rhs)) ||
-      (multiply->lhs()->sameAs(rhs) && multiply->rhs()->sameAs(lhs));
-}
-
 std::optional<int64_t> tiledGridProductLimit(Val* tile) {
   if (!tile->isConst() || !tile->isIntegralScalar() ||
       isUnsignedIntegralType(tile->dtype())) {
@@ -2139,65 +2139,14 @@ std::optional<int64_t> tiledGridProductLimit(Val* tile) {
   return std::nullopt;
 }
 
-// Return a product limit only when the launch is required to cover that exact
-// product, possibly divided by a constant tile size.
-std::optional<int64_t> launchProductLimit(Val* extent, Val* lhs, Val* rhs) {
-  constexpr auto max_grid = LaunchParams::kMaxGridDimX;
-  if (!extent->isIntegralScalar() || isUnsignedIntegralType(extent->dtype())) {
-    return std::nullopt;
-  }
-  if (isLaunchProduct(extent, lhs, rhs)) {
-    return max_grid;
-  }
-  auto* binary = dynamic_cast<BinaryOp*>(extent->definition());
-  if (binary == nullptr) {
-    return std::nullopt;
-  }
-  if (binary->getBinaryOpType() == BinaryOpType::Max &&
-      binary->lhs()->isIntegralScalar() && binary->rhs()->isIntegralScalar() &&
-      !isUnsignedIntegralType(binary->lhs()->dtype()) &&
-      !isUnsignedIntegralType(binary->rhs()->dtype())) {
-    auto lhs_limit = launchProductLimit(binary->lhs(), lhs, rhs);
-    return lhs_limit ? lhs_limit : launchProductLimit(binary->rhs(), lhs, rhs);
-  }
-  if (binary->getBinaryOpType() == BinaryOpType::CeilDiv &&
-      isLaunchProduct(binary->lhs(), lhs, rhs)) {
-    return tiledGridProductLimit(binary->rhs());
-  }
-  return std::nullopt;
-}
-
-bool isProductBoundedByLaunch(Val* lhs, Val* rhs, const Context& context) {
-  auto* lowered = context.lowered();
-  if (lowered == nullptr || !lowered->hasLaunchExtentValidations() ||
-      !emitsSignedInteger(lhs, DataType::Int) ||
-      !emitsSignedInteger(rhs, DataType::Int)) {
-    return false;
-  }
-  auto* extent =
-      lowered->info().parallelDimensionMap().getRaw(ParallelType::BIDx);
-  if (extent == nullptr) {
-    return false;
-  }
-  const auto max_product = launchProductLimit(extent, lhs, rhs);
-  if (!max_product) {
-    return false;
-  }
-  auto* lhs_bound = boundLaunchFactor(lhs);
-  auto* rhs_bound = boundLaunchFactor(rhs);
-  if (lhs_bound == nullptr || rhs_bound == nullptr ||
-      (lhs_bound->isConst() && rhs_bound->isConst())) {
-    return false;
-  }
-  auto* zero = IrBuilder::create<Val>(0L);
-  auto* one = IrBuilder::create<Val>(1L);
-  auto* limit = IrBuilder::divExpr(
-      IrBuilder::create<Val>(*max_product), IrBuilder::maxExpr(rhs_bound, one));
-  lowered->requireLaunchExtent(
-      IrBuilder::logicalOrExpr(
-          IrBuilder::eqExpr(rhs_bound, zero),
-          IrBuilder::leExpr(lhs_bound, limit)));
-  return true;
+Val* nonnegativeProductFits(Val* lhs, Val* rhs, int64_t limit) {
+  auto* fusion = lhs->container();
+  auto* rhs_or_one = IrBuilder::maxExpr(rhs, fusion->oneVal());
+  auto* lhs_limit =
+      IrBuilder::divExpr(IrBuilder::create<Val>(limit), rhs_or_one);
+  return IrBuilder::logicalOrExpr(
+      IrBuilder::eqExpr(rhs, fusion->zeroVal()),
+      IrBuilder::leExpr(lhs, lhs_limit));
 }
 
 bool matchesLaunchFactor(Val* raw, Val* factor) {
@@ -2242,6 +2191,14 @@ BinaryOp* findLaunchProduct(Val* raw, std::span<Val* const> factors) {
   if (binary == nullptr || binary->getBinaryOpType() != BinaryOpType::Mul) {
     return nullptr;
   }
+  if (factors.size() == 2) {
+    const auto matches = [&](Val* lhs, Val* rhs) {
+      return binary->lhs()->sameAs(lhs) && binary->rhs()->sameAs(rhs);
+    };
+    return matches(factors[0], factors[1]) || matches(factors[1], factors[0])
+        ? binary
+        : nullptr;
+  }
   std::vector<Val*> raw_factors;
   collectLaunchFactors(raw, raw_factors);
   if (raw_factors.size() < factors.size()) {
@@ -2265,10 +2222,60 @@ BinaryOp* findLaunchProduct(Val* raw, std::span<Val* const> factors) {
   return findLaunchProduct(binary->rhs(), factors);
 }
 
+struct GridProduct {
+  Val* launch_product;
+  BinaryOp* predicate_product;
+  int64_t limit;
+};
+
+// The grid extent bounds either an exact product or a tiled launch product.
+// A grouped predicate may reuse any checked subtree of the tiled product.
+std::optional<GridProduct> findGridProduct(
+    Val* extent,
+    std::span<Val* const> factors) {
+  if (extent == nullptr || !extent->isIntegralScalar() ||
+      isUnsignedIntegralType(extent->dtype())) {
+    return std::nullopt;
+  }
+  auto* binary = dynamic_cast<BinaryOp*>(extent->definition());
+  if (binary == nullptr) {
+    return std::nullopt;
+  }
+  const bool grouped = factors.size() > 2;
+  const auto op = binary->getBinaryOpType();
+  if (!grouped && op == BinaryOpType::Max &&
+      binary->lhs()->isIntegralScalar() && binary->rhs()->isIntegralScalar() &&
+      !isUnsignedIntegralType(binary->lhs()->dtype()) &&
+      !isUnsignedIntegralType(binary->rhs()->dtype())) {
+    auto match = findGridProduct(binary->lhs(), factors);
+    return match ? match : findGridProduct(binary->rhs(), factors);
+  }
+  auto* launch_product = extent;
+  int64_t limit = LaunchParams::kMaxGridDimX;
+  if (op == BinaryOpType::CeilDiv) {
+    auto tiled_limit = tiledGridProductLimit(binary->rhs());
+    if (!tiled_limit) {
+      return std::nullopt;
+    }
+    launch_product = binary->lhs();
+    limit = *tiled_limit;
+  } else if (grouped) {
+    return std::nullopt;
+  }
+  auto* product = findLaunchProduct(launch_product, factors);
+  if (product == nullptr) {
+    return std::nullopt;
+  }
+  return GridProduct{launch_product, product, limit};
+}
+
 // Build the host expression from the actual bound input sizes. Its checks run
 // in postorder, so evaluating each operand only uses arithmetic already
 // checked.
-Val* checkedLaunchExpression(Val* raw, std::vector<Val*>& checks) {
+Val* checkedLaunchExpression(
+    Val* raw,
+    std::vector<Val*>& checks,
+    int64_t product_limit = std::numeric_limits<int64_t>::max()) {
   if (raw->dtype() != DataType::Int &&
       (raw->dtype() != DataType::Index ||
        raw->kernel()->indexType() != DataType::Int)) {
@@ -2296,13 +2303,7 @@ Val* checkedLaunchExpression(Val* raw, std::vector<Val*>& checks) {
   }
   constexpr auto max = std::numeric_limits<int64_t>::max();
   if (op == BinaryOpType::Mul) {
-    auto* zero = raw->container()->zeroVal();
-    auto* one = raw->container()->oneVal();
-    auto* limit = IrBuilder::divExpr(
-        IrBuilder::create<Val>(max), IrBuilder::maxExpr(rhs, one));
-    checks.push_back(
-        IrBuilder::logicalOrExpr(
-            IrBuilder::eqExpr(rhs, zero), IrBuilder::leExpr(lhs, limit)));
+    checks.push_back(nonnegativeProductFits(lhs, rhs, product_limit));
     return IrBuilder::mulExpr(lhs, rhs);
   }
   if (!rhs->isConst()) {
@@ -2318,9 +2319,7 @@ Val* checkedLaunchExpression(Val* raw, std::vector<Val*>& checks) {
                                  : IrBuilder::ceilDivExpr(lhs, rhs);
 }
 
-Val* checkedGroupedLaunchProduct(
-    std::span<Val* const> factors,
-    const Context& context) {
+Val* checkedGridProduct(std::span<Val* const> factors, const Context& context) {
   auto* lowered = context.lowered();
   if (lowered == nullptr || !lowered->hasLaunchExtentValidations() ||
       lowered->indexType() != DataType::Int ||
@@ -2332,24 +2331,28 @@ Val* checkedGroupedLaunchProduct(
   }
   auto* extent =
       lowered->info().parallelDimensionMap().getRaw(ParallelType::BIDx);
-  auto* tiled = extent == nullptr
-      ? nullptr
-      : dynamic_cast<BinaryOp*>(extent->definition());
-  if (tiled == nullptr || tiled->getBinaryOpType() != BinaryOpType::CeilDiv) {
+  const auto grid = findGridProduct(extent, factors);
+  if (!grid) {
     return nullptr;
   }
-  const auto limit = tiledGridProductLimit(tiled->rhs());
-  if (!limit) {
-    return nullptr;
+  if (factors.size() == 2) {
+    auto* lhs = boundLaunchFactor(factors[0]);
+    auto* rhs = boundLaunchFactor(factors[1]);
+    if (lhs == nullptr || rhs == nullptr ||
+        (lhs->isConst() && rhs->isConst())) {
+      return nullptr;
+    }
+    lowered->requireLaunchExtent(nonnegativeProductFits(lhs, rhs, grid->limit));
+    return maybeFlattenedOpOf(
+        BinaryOpType::Mul,
+        {IrBuilder::maybeCastExpr(DataType::Int, factors[0]),
+         IrBuilder::maybeCastExpr(DataType::Int, factors[1])});
   }
-  auto* product = findLaunchProduct(tiled->lhs(), factors);
-  if (product == nullptr) {
-    return nullptr;
-  }
+  auto* product = grid->predicate_product;
   auto* kernel = lowered->kernel();
-  if (kernel->hasManaged(kCheckedLaunchProducts)) {
-    for (auto* checked :
-         kernel->getManaged<std::vector<Val*>>(kCheckedLaunchProducts)) {
+  auto* products = checkedLaunchProducts(kernel);
+  if (products != nullptr) {
+    for (auto* checked : *products) {
       auto* multiply = checked->definition()->as<BinaryOp>();
       if (multiply->lhs() == product->lhs() &&
           multiply->rhs() == product->rhs()) {
@@ -2358,11 +2361,10 @@ Val* checkedGroupedLaunchProduct(
     }
   }
   std::vector<Val*> checks;
-  auto* checked = checkedLaunchExpression(tiled->lhs(), checks);
-  if (checked == nullptr) {
+  if (checkedLaunchExpression(grid->launch_product, checks, grid->limit) ==
+      nullptr) {
     return nullptr;
   }
-  checks.push_back(IrBuilder::leExpr(checked, IrBuilder::create<Val>(*limit)));
   for (auto* check : checks) {
     lowered->requireLaunchExtent(check);
   }
@@ -2371,11 +2373,11 @@ Val* checkedGroupedLaunchProduct(
   // in a different grouping. Leave the original launch expression available
   // to the other simplification passes.
   auto* result = IrBuilder::mulExpr(product->lhs(), product->rhs());
-  if (!kernel->hasManaged(kCheckedLaunchProducts)) {
-    kernel->manage(kCheckedLaunchProducts, std::vector<Val*>{});
+  if (products == nullptr) {
+    kernel->manage(kCheckedLaunchProducts, std::vector<Val*>{result});
+  } else {
+    products->push_back(result);
   }
-  kernel->getManaged<std::vector<Val*>>(kCheckedLaunchProducts)
-      .push_back(result);
   return result;
 }
 
@@ -2938,11 +2940,12 @@ Val* boundedPredicateProduct(
     Val* denominator,
     const Context& context) {
   const bool grouped = isFlattenedMul(threshold) || isFlattenedMul(denominator);
-  const bool checked_group = hasCheckedLaunchGrouping(threshold) ||
-      hasCheckedLaunchGrouping(denominator);
+  const auto* products = checkedLaunchProducts(threshold->container());
+  bool checked_group = false;
   std::vector<Val*> factors;
   for (auto* operand : {threshold, denominator}) {
-    if (hasCheckedLaunchGrouping(operand)) {
+    if (hasCheckedLaunchGrouping(operand, products)) {
+      checked_group = true;
       prove::collectLaunchFactors(operand, factors);
     } else if (auto* mul = toFlattenedMul(operand->definition())) {
       factors.insert(factors.end(), mul->inputs().begin(), mul->inputs().end());
@@ -2951,7 +2954,7 @@ Val* boundedPredicateProduct(
     }
   }
   if (checked_group) {
-    return prove::checkedGroupedLaunchProduct(factors, context);
+    return prove::checkedGridProduct(factors, context);
   }
   if (std::ranges::any_of(factors, [](Val* factor) {
         return isFlattenedAdd(factor) || isFlattenedMul(factor) ||
@@ -2980,11 +2983,8 @@ Val* boundedPredicateProduct(
   }();
   if (!bounded_by_factors &&
       !prove::isProductBoundedByInputShapeVolume(factors, context) &&
-      !prove::isProductBoundedByOutputShapeVolume(factors, context) &&
-      (grouped ||
-       !prove::isProductBoundedByLaunch(threshold, denominator, context))) {
-    return grouped ? prove::checkedGroupedLaunchProduct(factors, context)
-                   : nullptr;
+      !prove::isProductBoundedByOutputShapeVolume(factors, context)) {
+    return prove::checkedGridProduct(factors, context);
   }
   if (bounded_by_factors && uses_input_shape) {
     threshold->container()->manage(kRequiresExecutorShapeValidation, true);
@@ -3085,12 +3085,13 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
     }
     auto* multiplier = denominator;
     auto* threshold = rhs;
+    const auto* products = checkedLaunchProducts(threshold->container());
     Val* new_rhs = nullptr;
     if (!threshold->isOne() && !multiplier->isOne() &&
         (isFlattenedMul(threshold) || isFlattenedMul(multiplier) ||
-         hasCheckedLaunchGrouping(threshold) ||
-         hasCheckedLaunchGrouping(multiplier) || isFlattenedAdd(threshold) ||
-         isFlattenedAdd(multiplier) ||
+         hasCheckedLaunchGrouping(threshold, products) ||
+         hasCheckedLaunchGrouping(multiplier, products) ||
+         isFlattenedAdd(threshold) || isFlattenedAdd(multiplier) ||
          !prove::isPredicateProductInRange(
              threshold, multiplier, context))) {
       new_rhs =
