@@ -1265,6 +1265,38 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
   EXPECT_TRUE(getLogicalSizeEqualities(packed.kernel()).empty());
 }
 
+TEST_F(ReshapeTest, OutputVolumeRequiresPositiveOmittedAxis) {
+  EnableOptionsGuard enable_options;
+  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+  Fusion fusion;
+  FusionGuard guard(&fusion);
+  auto* input = makeContigTensor(3);
+  fusion.addInput(input);
+  fusion.addOutput(sin(input));
+
+  GpuLower lowered(&fusion, {.index_type = PrimDataType::Int});
+  auto* kernel = lowered.kernel();
+  FusionGuard kernel_guard(kernel);
+  const auto& axes =
+      kernel->inputs().front()->as<TensorView>()->getLogicalDomain();
+  auto* index = IrBuilder::create<Val>(DataType::Index);
+  auto* predicate = IrBuilder::ltExpr(
+      IrBuilder::divExpr(index, axes.at(0)->extent()), axes.at(1)->extent());
+  auto* omitted = axes.at(2)->extent();
+  const std::vector<Val*> nonnegative = {
+      IrBuilder::geExpr(omitted, kernel->zeroVal())};
+  const std::vector<Val*> positive = {
+      IrBuilder::leExpr(kernel->oneVal(), omitted)};
+
+  EXPECT_TRUE(getOutputShapeAssumptions(lowered, predicate, predicate).empty());
+  EXPECT_TRUE(
+      getOutputShapeAssumptions(lowered, predicate, predicate, nonnegative)
+          .empty());
+  EXPECT_EQ(
+      getOutputShapeAssumptions(lowered, predicate, predicate, positive).size(),
+      1);
+}
+
 TEST_F(ReshapeTest, ExpandFlatten) {
 #ifdef FBCODE_CAFFE2
   GTEST_SKIP() << "Fails accuracy on V100 32gb";

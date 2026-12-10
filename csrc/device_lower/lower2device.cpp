@@ -663,6 +663,31 @@ Val* shapeProductOperand(Val* value) {
   return nullptr;
 }
 
+// Raw tensor metadata may describe zero-sized axes. Only use literal lower
+// bounds that hold explicitly in this scope to exclude an empty output.
+bool isPositiveOutputAxis(Val* extent, std::span<Val* const> assumptions) {
+  if (extent->isConst()) {
+    return extent->value().as<int64_t>() > 0;
+  }
+  return std::ranges::any_of(assumptions, [&](Val* assumption) {
+    auto* comparison = dynamic_cast<BinaryOp*>(assumption->definition());
+    if (comparison == nullptr) {
+      return false;
+    }
+    const auto op = comparison->getBinaryOpType();
+    const bool ascending = op == BinaryOpType::LT || op == BinaryOpType::LE;
+    if (!ascending && op != BinaryOpType::GT && op != BinaryOpType::GE) {
+      return false;
+    }
+    auto* subject = ascending ? comparison->rhs() : comparison->lhs();
+    auto* lower = ascending ? comparison->lhs() : comparison->rhs();
+    const bool strict = op == BinaryOpType::LT || op == BinaryOpType::GT;
+    return subject->sameAs(extent) && lower->isConst() &&
+        lower->isIntegralScalar() && !isUnsignedIntegralType(lower->dtype()) &&
+        lower->value().as<int64_t>() >= (strict ? 0 : 1);
+  });
+}
+
 bool isBoundedByOutputVolume(
     std::span<Val* const> factors,
     std::span<Val* const> shape,
@@ -693,12 +718,7 @@ bool isBoundedByOutputVolume(
   // any zero axis could hide overflow of an earlier multiplication.
   for (const auto& [axis, extent] : enumerate(shape)) {
     if ((factors.size() > 2 || !used[axis]) &&
-        !simplifyExpr(
-             IrBuilder::gtExpr(extent, extent->fusion()->zeroVal()),
-             {},
-             {assumptions.begin(), assumptions.end()},
-             /*preserve_error=*/true)
-             ->isTrue()) {
+        !isPositiveOutputAxis(extent, assumptions)) {
       return false;
     }
   }
