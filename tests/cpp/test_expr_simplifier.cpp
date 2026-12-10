@@ -1313,6 +1313,13 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulPreservesPackedSigns) {
       IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), wide_two);
   auto* mixed_simplified = simplifyExpr(mixed_predicate, {}, assumptions);
   ASSERT_NE(dynamic_cast<TernaryOp*>(mixed_simplified->definition()), nullptr);
+  auto* protected_index = IrBuilder::addExpr(numerator, kernel.magicZeroVal());
+  auto* protected_predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(protected_index, divisor), two);
+  auto* protected_simplified =
+      simplifyExpr(protected_predicate, {}, assumptions);
+  ASSERT_NE(
+      dynamic_cast<TernaryOp*>(protected_simplified->definition()), nullptr);
 
   for (int64_t raw_size : {2L, wrap - 2, wrap / 2}) {
     for (int64_t index : {1L, 3L, 4L, wrap / 2 - 1}) {
@@ -1327,6 +1334,11 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulPreservesPackedSigns) {
       EXPECT_EQ(
           evaluator.evaluate(mixed_predicate).as<bool>(),
           evaluator.evaluate(mixed_simplified).as<bool>())
+          << index << ", " << raw_size;
+      evaluator.bind(kernel.magicZeroVal(), 0L);
+      EXPECT_EQ(
+          evaluator.evaluate(protected_predicate).as<bool>(),
+          evaluator.evaluate(protected_simplified).as<bool>())
           << index << ", " << raw_size;
     }
   }

@@ -2089,8 +2089,21 @@ bool arePartialProductsInRange(
 // An inline operation can promote its operands independently of the Val dtype.
 bool emitsSignedInteger(Val* value, DataType expected) {
   const auto dtype = resolveIndexDtype(value->dtype(), value->container());
-  if (dtype != expected || value->isA<NamedScalar>()) {
+  if (dtype != expected) {
     return false;
+  }
+  if (const auto* named = dynamic_cast<NamedScalar*>(value)) {
+    if (!value->container()->isA<kir::Kernel>()) {
+      return false;
+    }
+    // Codegen casts CUDA indices and dimensions to the kernel's index type.
+    // The runtime declares the magic zero variable as int in either mode.
+    if (isMagicZero(value)) {
+      return expected == DataType::Int32;
+    }
+    return expected == value->kernel()->indexType() &&
+        (named->getParallelIndex().has_value() ||
+         named->getParallelDim().has_value());
   }
   if (value->isConst()) {
     const auto literal = value->value().as<int64_t>();
@@ -3015,17 +3028,6 @@ bool hasNarrowTensorMetadata(Val* value) {
       std::ranges::any_of(definition->inputs(), hasNarrowTensorMetadata);
 }
 
-bool emitsSignedIndex32(Val* value) {
-  const auto* named = dynamic_cast<NamedScalar*>(value);
-  // Codegen casts CUDA parallel index names to the kernel's signed index type.
-  if (named != nullptr && named->definition() == nullptr &&
-      named->getParallelIndex().has_value() &&
-      value->container()->isA<kir::Kernel>()) {
-    return value->kernel()->indexType() == DataType::Int32;
-  }
-  return prove::emitsSignedInteger(value, DataType::Int32);
-}
-
 // The caller bounds both d * D and i + d. The latter expresses the rounding
 // correction when i and d have opposite signs without shifting d * D.
 Val* signedPredicateProduct(Val* i, Val* d, Val* product) {
@@ -3061,7 +3063,7 @@ Val* narrowInputShapePredicate(
   std::array<Val*, 3> factors;
   if (inner_div != nullptr &&
       inner_div->getBinaryOpType() == BinaryOpType::Div &&
-      emitsSignedIndex32(inner_div->rhs()) &&
+      prove::emitsSignedInteger(inner_div->rhs(), DataType::Int32) &&
       isValidDenominator(inner_div->rhs(), context) &&
       prove::emitsSignedInteger(threshold, DataType::Int32)) {
     numerator = inner_div->lhs();
@@ -3077,7 +3079,7 @@ Val* narrowInputShapePredicate(
   } else {
     return nullptr;
   }
-  if (!emitsSignedIndex32(numerator) ||
+  if (!prove::emitsSignedInteger(numerator, DataType::Int32) ||
       !prove::isProductOfNarrowInputAxes(factors)) {
     return nullptr;
   }
@@ -3102,14 +3104,14 @@ Val* convertNarrowMetadataPredicate(
     Val* denominator,
     const Context& context) {
   if (context.preserveError() || !isValidDenominator(denominator, context) ||
-      !emitsSignedIndex32(denominator)) {
+      !prove::emitsSignedInteger(denominator, DataType::Int32)) {
     return nullptr;
   }
   if (auto* predicate = narrowInputShapePredicate(
           numerator, threshold, denominator, context)) {
     return predicate;
   }
-  if (!emitsSignedIndex32(numerator)) {
+  if (!prove::emitsSignedInteger(numerator, DataType::Int32)) {
     return nullptr;
   }
   // Adding the widened index and divisor is safe for two signed 32-bit values.
