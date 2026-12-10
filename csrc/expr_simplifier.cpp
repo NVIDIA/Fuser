@@ -2039,9 +2039,6 @@ bool isProductInRange(
     DataType dtype,
     const Context& context) {
   const auto divisor = static_cast<int64_t>(rhs->value());
-  if (divisor == 0) {
-    return true;
-  }
   dtype = resolveIndexDtype(dtype, lhs->container());
   if (dtype == DataType::Index) {
     // Before lowering, the kernel can still select 32-bit indexing.
@@ -2056,6 +2053,18 @@ bool isProductInRange(
   // the absolute value of a divisor or negate a predicate term.
   const auto signed_min = bits == 64 ? -max : -max - 1;
   const auto min = is_unsigned ? 0 : signed_min;
+  if (is_unsigned) {
+    // Integer folding stores constants as int64_t. A negative payload in
+    // an unsigned constant can denote a large positive divisor in codegen.
+    const auto multiplicand = lhs->value().as<int64_t>();
+    if (multiplicand < min || multiplicand > max || divisor < min ||
+        divisor > max) {
+      return false;
+    }
+  }
+  if (divisor == 0) {
+    return true;
+  }
   const auto lower = divisor > 0 ? min / divisor : max / divisor;
   const auto upper = divisor > 0 ? max / divisor : min / divisor;
   return greaterEqual(lhs, IrBuilder::create<Val>(lower), context) &&
@@ -3322,7 +3331,19 @@ Val* cancelDivMod(Val* value, const Context& context) {
         Val* lhs_lhs = lhs_def->lhs();
         Val* lhs_rhs = lhs_def->rhs();
         if (lhs_rhs->isConst() && rhs->isConst()) {
-          auto dtype = promoteType(lhs_rhs->dtype(), rhs->dtype());
+          const auto numerator_dtype = lhs_lhs->dtype();
+          const auto inner_divisor_dtype = lhs_rhs->dtype();
+          const auto outer_divisor_dtype = rhs->dtype();
+          if ((isUnsignedIntegralType(numerator_dtype) ||
+               isUnsignedIntegralType(inner_divisor_dtype) ||
+               isUnsignedIntegralType(outer_divisor_dtype)) &&
+              (numerator_dtype != inner_divisor_dtype ||
+               numerator_dtype != outer_divisor_dtype)) {
+            // The outer division can convert the signed quotient to unsigned.
+            // Combining the divisors would convert the numerator instead.
+            return value;
+          }
+          auto dtype = promoteType(inner_divisor_dtype, outer_divisor_dtype);
           if (isIntegralType(dtype) &&
               !prove::isProductInRange(lhs_rhs, rhs, dtype, context)) {
             return value;

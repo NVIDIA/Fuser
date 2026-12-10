@@ -708,6 +708,7 @@ TEST_F(ExprSimplifierTest, DoubleDivRepresentableConstantProduct) {
     EXPECT_TRUE(simplifyExpr(nested)->sameAs(combined));
   };
 
+  check(DataType::UInt64, 2);
   check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2);
   check(DataType::Int, std::numeric_limits<int64_t>::max() / 2);
   check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2 + 1);
@@ -738,6 +739,16 @@ TEST_F(ExprSimplifierTest, DoubleDivSkipsUnsafeConstantProduct) {
   // INT64_MIN fits, but taking its absolute value during further
   // simplification would overflow.
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2);
+}
+
+TEST_F(ExprSimplifierTest, DoubleDivKeepsUnsignedDivisorBitPatterns) {
+  const auto dtype = DataType::UInt64;
+  auto* numerator = IrBuilder::create<Val>(dtype);
+  // Codegen interprets this int64_t payload as UINT64_MAX - 1.
+  auto* divisor = IrBuilder::create<Val>(-2L, dtype);
+  auto* nested =
+      IrBuilder::divExpr(IrBuilder::divExpr(numerator, divisor), divisor);
+  EXPECT_TRUE(simplifyExpr(nested)->sameAs(nested));
 }
 
 TEST_F(ExprSimplifierTest, DoubleDivConstantProductUsesPromotedType) {
