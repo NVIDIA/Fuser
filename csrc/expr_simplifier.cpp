@@ -3098,7 +3098,7 @@ Val* narrowGroupedPredicate(
   std::array<Val*, 3> factors;
   if (inner_div != nullptr &&
       inner_div->getBinaryOpType() == BinaryOpType::Div &&
-      prove::emitsSignedInteger(inner_div->rhs(), DataType::Int32) &&
+      prove::emitsSignedInteger(numerator, DataType::Int32) &&
       isValidDenominator(inner_div->rhs(), context) &&
       prove::emitsSignedInteger(threshold, DataType::Int32)) {
     numerator = inner_div->lhs();
