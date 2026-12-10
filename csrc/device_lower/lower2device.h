@@ -300,6 +300,14 @@ class GpuLower : public NonCopyable {
     return validations_;
   }
 
+  // Return the logical extents of an output whose materialized tensor can
+  // attest to the product of those extents fitting in int64_t.
+  std::vector<Val*> getMaterializedOutputShape(size_t output_index) const;
+
+  void requireMaterializedOutputShape(
+      size_t output_index,
+      const std::vector<Val*>& shape);
+
   // Get the index variable assigned for a given loop ID. Currently
   //  it's a wrapper around ComputeAtMap::getIndexVariable or
   // IdModel::getLoopIndexVariable if IdModelEnableOption::Loop is

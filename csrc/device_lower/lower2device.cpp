@@ -39,6 +39,7 @@
 #include <instrumentation.h>
 #include <ir/utils.h>
 
+#include <limits>
 #include <list>
 #include <unordered_map>
 #include <unordered_set>
@@ -515,6 +516,96 @@ GpuLower* GpuLower::current() {
 
 bool GpuLower::hasCurrent() {
   return active_gpu_lower != nullptr;
+}
+
+std::vector<Val*> GpuLower::getMaterializedOutputShape(
+    size_t output_index) const {
+  // The host IR JIT launches directly without KernelExecutor's check for
+  // preallocated outputs.
+  if (indexType() != PrimDataType::Int ||
+      isOptionEnabled(EnableOption::HostIrJit)) {
+    return {};
+  }
+  const auto has_plain_sizes = [](const TensorView* tv) {
+    const auto is_sharded_id = [](IterDomain* id) {
+      return id->isDeviceDim() || id->isStream();
+    };
+    return getLastDimAdjustment(tv->dtype()).isTrivial() &&
+        std::ranges::none_of(tv->getLogicalDomain(), is_sharded_id) &&
+        std::ranges::none_of(tv->getLoopDomain(), is_sharded_id);
+  };
+  auto* tv = dynamic_cast<TensorView*>(fusion_->outputs().at(output_index));
+  if (tv == nullptr || tv->isFusionInput() || tv->hasAllocation() ||
+      fusion_->getOutputAlias(tv).type != AllocationType::New ||
+      !has_plain_sizes(tv)) {
+    return {};
+  }
+
+  // replaceSymbolicSizes substitutes the same scalar for exact-mapped
+  // extents. Keep each logical axis separately, including repeated extents.
+  // The allocator uses this same domain for outputs without an allocation
+  // domain. Restrict the witness to extents available from the kernel inputs.
+  std::vector<Val*> shape;
+  shape.reserve(tv->getLogicalDomain().size());
+  for (auto* id : tv->getLogicalDomain()) {
+    if (id->isReduction() || id->isStride()) {
+      continue;
+    }
+    auto* extent = id->getMaybeExpandedExtent();
+    if (extent->dtype() != DataType::Index &&
+        extent->dtype() != DataType::Int) {
+      return {};
+    }
+    if (!extent->isConst()) {
+      if (!ir_utils::isTensorSize(extent)) {
+        return {};
+      }
+      auto* item = extent->definition()->as<GetItem>();
+      auto* attr = item->array()->definition()->as<GetAttr>();
+      auto* metadata = attr->struct_()->definition()->as<GetMetaData>();
+      auto* source = metadata->in()->as<TensorView>();
+      if (attr->attr() != "logical_size" || !source->isFusionInput() ||
+          !has_plain_sizes(source)) {
+        return {};
+      }
+    }
+    shape.push_back(extent);
+  }
+  return shape;
+}
+
+void GpuLower::requireMaterializedOutputShape(
+    size_t output_index,
+    const std::vector<Val*>& shape) {
+  const auto message = to_str(
+      "Logical volume of output ", output_index, " does not fit in int64_t");
+  if (std::ranges::any_of(validations_, [&](const auto& check) {
+        return check.second == message;
+      })) {
+    return;
+  }
+
+  // Allocation establishes this bound on the resulting tensor. Validate the
+  // inferred volume explicitly because callers can also supply output
+  // buffers. Divide the remaining budget so the check never forms a product.
+  auto* limit = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
+  auto* has_zero = fusion_->falseVal();
+  auto* nonnegative = fusion_->trueVal();
+  for (auto* extent : shape) {
+    limit = IrBuilder::divExpr(
+        limit, IrBuilder::maxExpr(extent, fusion_->oneVal()));
+    has_zero = IrBuilder::logicalOrExpr(
+        has_zero, IrBuilder::eqExpr(extent, fusion_->zeroVal()));
+    nonnegative = IrBuilder::logicalAndExpr(
+        nonnegative, IrBuilder::geExpr(extent, fusion_->zeroVal()));
+  }
+  auto* fits = IrBuilder::logicalAndExpr(
+      nonnegative,
+      IrBuilder::logicalOrExpr(
+          has_zero, IrBuilder::gtExpr(limit, fusion_->zeroVal())));
+  // Preserve the explicit zero check: empty tensors have zero volume even
+  // when multiplying the remaining extents would overflow.
+  validations_.emplace_back(fits, message);
 }
 
 void GpuLower::propagateExprInfo(const Expr* old_expr, const Expr* new_expr) {

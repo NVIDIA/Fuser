@@ -8,6 +8,7 @@
 #include <expr_simplifier.h>
 
 #include <debug.h>
+#include <device_lower/lower2device.h>
 #include <device_lower/pass/magic_zero.h>
 #include <ir/all_nodes.h>
 #include <ir/builder.h>
@@ -172,8 +173,9 @@ class Context {
   Context(
       const std::list<VarInfo>& variables,
       std::vector<Val*> assumptions,
-      bool preserve_error)
-      : preserve_error_(preserve_error) {
+      bool preserve_error,
+      GpuLower* lowered)
+      : preserve_error_(preserve_error), lowered_(lowered) {
     var_order_.reserve(variables.size());
     var_set_.reserve(variables.size());
     less_than_.reserve(assumptions.size());
@@ -254,6 +256,10 @@ class Context {
     return preserve_error_;
   }
 
+  GpuLower* lowered() const {
+    return lowered_;
+  }
+
   bool isUnrolledLoopIndex(Val* x) const {
     return unrolled_loop_index_.count(x) > 0;
   }
@@ -298,6 +304,7 @@ class Context {
 
  private:
   bool preserve_error_ = false;
+  GpuLower* lowered_ = nullptr;
   std::vector<Val*> var_order_;
   std::unordered_set<Val*> var_set_;
   std::unordered_set<Val*> unrolled_loop_index_;
@@ -2122,6 +2129,24 @@ bool isProductBoundedByInputShapeVolume(
       factors, shape, std::numeric_limits<int64_t>::max(), context);
 }
 
+bool isProductBoundedByOutputShapeVolume(
+    std::span<Val* const> factors,
+    const Context& context) {
+  auto* lowered = context.lowered();
+  if (lowered == nullptr) {
+    return false;
+  }
+  for (auto i : arange(lowered->kernel()->outputs().size())) {
+    const auto shape = lowered->getMaterializedOutputShape(i);
+    if (isProductBoundedByShapeVolume(
+            factors, shape, std::numeric_limits<int64_t>::max(), context)) {
+      lowered->requireMaterializedOutputShape(i, shape);
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace prove
 
 namespace {
@@ -2566,7 +2591,8 @@ Val* boundedPredicateProduct(
     return true;
   }();
   if (!bounded_by_factors &&
-      !prove::isProductBoundedByInputShapeVolume(factors, context)) {
+      !prove::isProductBoundedByInputShapeVolume(factors, context) &&
+      !prove::isProductBoundedByOutputShapeVolume(factors, context)) {
     return nullptr;
   }
   for (auto*& factor : factors) {
@@ -3327,8 +3353,19 @@ Val* simplifyExpr(
     const std::list<VarInfo>& variables,
     std::vector<Val*> assumptions,
     bool preserve_error) {
+  return simplifyExpr(
+      value, variables, std::move(assumptions), preserve_error, nullptr);
+}
+
+Val* simplifyExpr(
+    Val* value,
+    const std::list<VarInfo>& variables,
+    std::vector<Val*> assumptions,
+    bool preserve_error,
+    GpuLower* lowered) {
   FusionGuard fg(value->fusion());
-  const Context context(variables, std::move(assumptions), preserve_error);
+  const Context context(
+      variables, std::move(assumptions), preserve_error, lowered);
   auto logger = debug_print::createLogger(value);
 
   // nullptr -> disable nothing

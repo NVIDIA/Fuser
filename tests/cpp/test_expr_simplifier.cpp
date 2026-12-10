@@ -18,10 +18,13 @@
 
 #include <gtest/gtest.h>
 
+#include "device_lower/lower2device.h"
 #include "exceptions.h"
+#include "expr_evaluator.h"
 #include "expr_simplifier.h"
 #include "kernel.h"
 #include "ops/all_ops.h"
+#include "options.h"
 #include "tests/cpp/utils.h"
 #include "validator_utils.h"
 
@@ -1209,6 +1212,61 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsGroupedFactor) {
   EXPECT_TRUE(simplifyExpr(sum, {}, {"i1 >= 0"_})->sameAs(sum));
   auto product = "i1 / 2 < ( i2 * i3 )"_;
   EXPECT_TRUE(simplifyExpr(product, {}, {"i1 >= 0"_})->sameAs(product));
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
+  EnableOptionsGuard enable_options;
+  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+
+  Fusion fusion;
+  FusionGuard fusion_guard(&fusion);
+  auto* first = makeContigConcreteTensor({-1, 1});
+  auto* second = makeContigTensor(1);
+  fusion.addInput(first);
+  fusion.addInput(second);
+  fusion.addOutput(add(first, second));
+
+  GpuLower lowered(&fusion, {.index_type = PrimDataType::Int});
+  auto* kernel = lowered.kernel();
+  FusionGuard kernel_guard(kernel);
+  const auto logical_extent = [&](size_t input) {
+    return kernel->inputs()
+        .at(input)
+        ->as<TensorView>()
+        ->getLogicalDomain()
+        .at(0)
+        ->extent();
+  };
+  auto* divisor = logical_extent(0);
+  auto* threshold = logical_extent(1);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(numerator, kernel->zeroVal()),
+      IrBuilder::gtExpr(divisor, kernel->zeroVal()),
+      IrBuilder::gtExpr(threshold, kernel->zeroVal())};
+
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+  auto* simplified = simplifyExpr(predicate, {}, assumptions, false, &lowered);
+  auto* comparison = simplified->definition()->as<BinaryOp>();
+  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+  EXPECT_EQ(
+      comparison->rhs()->definition()->as<BinaryOp>()->getBinaryOpType(),
+      BinaryOpType::Mul);
+
+  const auto& validations = lowered.validations();
+  ASSERT_EQ(validations.size(), 1);
+  const auto fits = [&](int64_t first_size, int64_t second_size) {
+    ExpressionEvaluator evaluator;
+    evaluator.bind(divisor, first_size);
+    evaluator.bind(threshold, second_size);
+    return evaluator.evaluate(validations.front().first).as<bool>();
+  };
+  constexpr auto max = std::numeric_limits<int64_t>::max();
+  EXPECT_TRUE(fits(max / 2, 2));
+  EXPECT_FALSE(fits(max / 2 + 1, 2));
+  EXPECT_TRUE(fits(max, 0));
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesTensorSizeBound) {
