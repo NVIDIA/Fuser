@@ -1859,11 +1859,16 @@ std::optional<int64_t> inputExtentUpperBound(Val* value) {
   if (!extent) {
     return std::nullopt;
   }
-  const auto volume = getValidatedReshapeInputVolume(extent->tensor);
-  if (!kHasCheckedTensorNumel) {
-    return volume;
-  }
   const auto max = std::numeric_limits<int64_t>::max();
+  const auto volume = getValidatedReshapeInputVolume(extent->tensor);
+  const auto flatten =
+      getValidatedFlattenInputExtentUpperBound(extent->tensor, extent->axis);
+  const auto validated_bound = flatten
+      ? std::optional<int64_t>(std::min(*flatten, volume.value_or(max)))
+      : volume;
+  if (!kHasCheckedTensorNumel) {
+    return validated_bound;
+  }
   int64_t other_extents = 1;
   for (const auto& [axis, id] : enumerate(
            TensorDomain::noReductions(extent->tensor->getLogicalDomain()))) {
@@ -1872,15 +1877,15 @@ std::optional<int64_t> inputExtentUpperBound(Val* value) {
     }
     auto* size = id->getMaybeExpandedExtent();
     if (id->isBroadcast() || !size->isConstInt()) {
-      return volume;
+      return validated_bound;
     }
     const auto dim = size->evaluate().as<int64_t>();
     if (dim <= 0 || dim > max / other_extents) {
-      return volume;
+      return validated_bound;
     }
     other_extents *= dim;
   }
-  return std::min(max / other_extents, volume.value_or(max));
+  return std::min(max / other_extents, validated_bound.value_or(max));
 }
 
 // Find an inclusive bound from a literal or a comparison in the context.

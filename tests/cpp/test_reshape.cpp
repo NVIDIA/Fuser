@@ -13,6 +13,8 @@
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <c10/cuda/CUDAStream.h>
 
 #include "codegen.h"
@@ -1255,6 +1257,21 @@ TEST_F(ReshapeTest, ExpandFlatten) {
 
   testValidate(
       executor_cache.fusion(), cg_outputs, {input}, __LINE__, __FILE__);
+
+  // Zero-stride inputs exercise the logical extent without allocating the
+  // corresponding storage. The last valid extent still fits for an empty
+  // outer dimension, and the next value overflows even for one output row.
+  constexpr int64_t limit = std::numeric_limits<int64_t>::max() / 8;
+  auto storage = at::empty({1}, options);
+  auto empty = storage.as_strided({0, limit, 1}, {0, 0, 0});
+  auto empty_outputs = executor_cache.runFusionWithInputs({empty});
+  EXPECT_EQ(empty_outputs[0].as<at::Tensor>().numel(), 0);
+
+  auto overflow = storage.as_strided({1, limit + 1, 1}, {0, 0, 0});
+  EXPECT_THAT(
+      [&] { executor_cache.runFusionWithInputs({overflow}); },
+      ::testing::ThrowsMessage<nvfError>(
+          ::testing::HasSubstr("Flattened extent does not fit in int64_t.")));
 }
 
 TEST_F(ReshapeTest, IllegalReductionFlatten) {

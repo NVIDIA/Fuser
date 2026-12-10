@@ -20,6 +20,7 @@
 
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace nvfuser {
@@ -29,6 +30,11 @@ class DynamicTransformInitialInfoBuilder;
 
 //! The fixed element count of an input validated by FusionExecutorCache.
 std::optional<int64_t> getValidatedReshapeInputVolume(const TensorView* input);
+
+//! The upper bound on an input dimension from a validated flatten extent.
+std::optional<int64_t> getValidatedFlattenInputExtentUpperBound(
+    const TensorView* input,
+    int64_t axis);
 
 //! Initial information derived only from the symbolic Fusion without input
 //! sizes
@@ -73,17 +79,21 @@ class DynamicTransformInitialInfo {
     return dynamic_reshaped_tvs_;
   }
 
-  using ValidatedReshapeInputVolumes = std::vector<std::pair<int64_t, int64_t>>;
+  // Positions refer to the original fusion's input and logical axis order.
+  using InputAxisBounds = std::vector<std::tuple<int64_t, int64_t, int64_t>>;
+  struct ValidatedReshapeInputBounds {
+    std::vector<std::pair<int64_t, int64_t>> volumes;
+    InputAxisBounds flatten_extents;
+  };
 
-  //! Check fixed element counts against the actual tensor arguments before
-  //! FusionExecutorCache can reuse an existing runtime for a new input shape.
-  ValidatedReshapeInputVolumes validateReshapeInputVolumes(
+  //! Check reshape shape preconditions against the actual tensor arguments
+  //! before FusionExecutorCache evaluates shapes or reuses a runtime.
+  ValidatedReshapeInputBounds validateReshapeInputBounds(
       const KernelArgumentHolder& args) const;
 
-  //! Record the validated element counts by input position in the cloned
-  //! fusion.
-  void recordValidatedReshapeInputVolumes(
-      const ValidatedReshapeInputVolumes& validated_volumes) const;
+  //! Record checked element counts and extent bounds on the cloned inputs.
+  void recordValidatedReshapeInputBounds(
+      const ValidatedReshapeInputBounds& bounds) const;
 
   //! Return a vector of outputs of Resize expressions that have symbolic output
   //! IterTypes
