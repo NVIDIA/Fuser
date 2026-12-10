@@ -2961,14 +2961,12 @@ void appendPredicateFactors(Val* operand, std::vector<Val*>& factors) {
   }
 }
 
-// Match (x % E) / d < D when the existing denominator E is exactly D * d.
-// A defined evaluation of the original remainder already evaluates E in the
-// same signed type. Reuse E to preserve its grouping and arithmetic width.
-Val* existingPredicateProduct(
+// Match (x % E) / d < D when the existing denominator E is exactly D * d
+// in the same signed arithmetic width.
+Val* matchingRemainderProduct(
     Val* numerator,
     Val* threshold,
-    Val* denominator,
-    const Context& context) {
+    Val* denominator) {
   auto* remainder = toDivModOp(numerator->definition());
   if (remainder == nullptr ||
       remainder->getBinaryOpType() != BinaryOpType::Mod ||
@@ -2984,8 +2982,7 @@ Val* existingPredicateProduct(
       (dtype != DataType::Int32 && dtype != DataType::Int) ||
       !prove::emitsSignedInteger(product, dtype) ||
       !prove::emitsSignedInteger(threshold, dtype) ||
-      !prove::emitsSignedInteger(denominator, dtype) ||
-      !prove::isNonNegative(threshold, context)) {
+      !prove::emitsSignedInteger(denominator, dtype)) {
     return nullptr;
   }
   std::vector<Val*> factors;
@@ -3119,6 +3116,20 @@ Val* convertNarrowMetadataPredicate(
       !prove::emitsSignedInteger(denominator, DataType::Int32)) {
     return nullptr;
   }
+  if (prove::emitsSignedInteger(numerator, DataType::Int32) &&
+      matchingRemainderProduct(numerator, threshold, denominator) != nullptr) {
+    // For a defined evaluation of (x % (D*d)) / d, the remainder magnitude
+    // is strictly below |D*d|. The quotient magnitude is thus below |D|, so
+    // the comparison with D is true exactly when D is positive. D is nonzero
+    // on these evaluations. Read the packed sign bit rather than relying on
+    // the positivity of the original logical extent.
+    auto* sign_bit = IrBuilder::create<Val>(
+        int64_t{1} << std::numeric_limits<int32_t>::digits);
+    auto* packed_threshold = IrBuilder::maybeCastExpr(DataType::Int, threshold);
+    return IrBuilder::eqExpr(
+        IrBuilder::bitwiseAndExpr(packed_threshold, sign_bit),
+        IrBuilder::create<Val>(0L));
+  }
   if (auto* predicate =
           narrowGroupedPredicate(numerator, threshold, denominator, context)) {
     return predicate;
@@ -3199,8 +3210,11 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
          hasCheckedLaunchGrouping(multiplier, products) ||
          isFlattenedAdd(threshold) || isFlattenedAdd(multiplier) ||
          !prove::isPredicateProductInRange(threshold, multiplier, context))) {
-      new_rhs =
-          existingPredicateProduct(numerator, threshold, multiplier, context);
+      if (prove::isNonNegative(threshold, context)) {
+        // A defined evaluation of the original remainder already evaluates
+        // this product. Reuse its grouping and arithmetic width.
+        new_rhs = matchingRemainderProduct(numerator, threshold, multiplier);
+      }
       if (new_rhs == nullptr) {
         new_rhs = boundedPredicateProduct(threshold, multiplier, context);
       }

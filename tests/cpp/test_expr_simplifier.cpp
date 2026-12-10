@@ -1460,6 +1460,40 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulReusesRemainderDenominator) {
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->isTrue());
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesPackedRemainderThresholdSign) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* x = IrBuilder::create<Val>(DataType::Index);
+  auto* threshold = "T0.logical_size[0]"_;
+  auto* divisor = IrBuilder::create<Val>(DataType::Index);
+  auto* product = IrBuilder::mulExpr(threshold, divisor);
+  auto* remainder = IrBuilder::modExpr(x, product);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(remainder, divisor), threshold);
+  kernel.assumePositive(threshold);
+  auto* simplified = simplifyExpr(predicate);
+  auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_EQ(comparison->getBinaryOpType(), BinaryOpType::Eq);
+  EXPECT_TRUE(simplifyExpr(predicate, {}, {}, /*preserve_error=*/true)
+                  ->sameAs(predicate));
+
+  for (int64_t packed_threshold : {-3, 3}) {
+    for (int64_t packed_divisor : {-2, 2}) {
+      for (int64_t index : {-7, 7}) {
+        ExpressionEvaluator evaluator;
+        evaluator.bind(x, index);
+        evaluator.bind(threshold, packed_threshold);
+        evaluator.bind(divisor, packed_divisor);
+        EXPECT_EQ(
+            evaluator.evaluate(predicate).as<bool>(), packed_threshold > 0);
+        EXPECT_EQ(
+            evaluator.evaluate(simplified).as<bool>(), packed_threshold > 0);
+      }
+    }
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsEachPartialProduct) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
   FusionGuard guard(&kernel);
