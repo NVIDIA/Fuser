@@ -1786,6 +1786,18 @@ DataType resolveIndexDtype(DataType dtype, const Fusion* fusion) {
   return dtype;
 }
 
+bool hasNarrowTensorMetadata(Val* value) {
+  if (!value->isIntegralScalar()) {
+    return false;
+  }
+  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+    return true;
+  }
+  const auto* definition = value->definition();
+  return definition != nullptr &&
+      std::ranges::any_of(definition->inputs(), hasNarrowTensorMetadata);
+}
+
 // Prove the range of lhs * rhs by dividing the bounds before folding the
 // product. The interval contains zero, so truncation rounds the lower bound
 // up and the upper bound down, for either sign of rhs.
@@ -1999,6 +2011,14 @@ std::optional<ConstantBound> constantBound(
         }
       }
     }
+  }
+  // Shape axioms are recorded before lowering and may follow an extent
+  // when it is replaced with packed metadata. They do not constrain the
+  // sign or bounds of the value after narrowing.
+  if (value->container()->isA<kir::Kernel>() &&
+      value->kernel()->indexType() == DataType::Int32 &&
+      hasNarrowTensorMetadata(value)) {
+    return result;
   }
   const auto update = [&](const auto& comparisons, bool strict) {
     for (const auto& [a, b] : comparisons) {
@@ -3016,18 +3036,6 @@ Val* boundedPredicateProduct(
   return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
 }
 
-bool hasNarrowTensorMetadata(Val* value) {
-  if (!value->isIntegralScalar()) {
-    return false;
-  }
-  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
-    return true;
-  }
-  const auto* definition = value->definition();
-  return definition != nullptr &&
-      std::ranges::any_of(definition->inputs(), hasNarrowTensorMetadata);
-}
-
 // The caller bounds both d * D and i + d. The latter expresses the rounding
 // correction when i and d have opposite signs without shifting d * D.
 Val* signedPredicateProduct(Val* i, Val* d, Val* product) {
@@ -3170,8 +3178,8 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   }
   if (value->container()->isA<kir::Kernel>() &&
       value->kernel()->indexType() == DataType::Int32 &&
-      (hasNarrowTensorMetadata(numerator) ||
-       hasNarrowTensorMetadata(denominator))) {
+      (prove::hasNarrowTensorMetadata(numerator) ||
+       prove::hasNarrowTensorMetadata(denominator))) {
     if (auto* predicate = convertNarrowMetadataPredicate(
             numerator, rhs, denominator, context)) {
       return predicate;

@@ -1359,6 +1359,10 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNestedDivisors) {
   auto* index = IrBuilder::create<Val>(DataType::Index);
   auto* first = size(kernel.inputs()[0]);
   auto* second = size(kernel.inputs()[1]);
+  // Axioms added for logical sizes may survive after replacing their
+  // operands with the packed Index32 metadata.
+  kernel.assumePositive(first);
+  kernel.assumePositive(second);
   auto* four = IrBuilder::create<Val>(4L, DataType::Index);
   auto* predicate = IrBuilder::ltExpr(
       IrBuilder::divExpr(
@@ -1373,6 +1377,12 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNestedDivisors) {
 
   constexpr int64_t min = std::numeric_limits<int32_t>::min();
   constexpr int64_t max = std::numeric_limits<int32_t>::max();
+  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
+  auto* overflow = IrBuilder::ltExpr(
+      IrBuilder::divExpr(IrBuilder::divExpr(index, first), second), two);
+  auto* bounded = simplifyExpr(overflow);
+  // Two packed INT32_MIN divisors would make the full product 2^63.
+  EXPECT_NE(bounded->toInlineString().find(" / "), std::string::npos);
   for (int64_t a : {min, -2L, 2L, max}) {
     for (int64_t b : {min, -9L, 9L, max - 4}) {
       for (int64_t i : {min, -17L, 0L, 17L, max}) {
