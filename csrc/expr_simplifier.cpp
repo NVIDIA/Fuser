@@ -2147,7 +2147,7 @@ struct ConstantBound {
 
 struct ConstantBoundOptions {
   bool use_equivalent_bounds = true;
-  bool use_inherited_axioms = true;
+  bool use_inherited_ordering = true;
 };
 
 // Find an inclusive bound and record whether proving it used input shape
@@ -2270,7 +2270,7 @@ std::optional<ConstantBound> constantBound(
       }
     }
   };
-  const bool explicit_only = packed || !options.use_inherited_axioms;
+  const bool explicit_only = packed || !options.use_inherited_ordering;
   update(
       explicit_only ? context.getExplicitLessEqual()
                     : context.getKnownLessEqual(),
@@ -2292,7 +2292,7 @@ std::optional<ConstantBound> constantBound(
             upper,
             context,
             {.use_equivalent_bounds = false,
-             .use_inherited_axioms = options.use_inherited_axioms});
+             .use_inherited_ordering = options.use_inherited_ordering});
         if (bound &&
             (!result ||
              (upper ? bound->value < result->value
@@ -2597,7 +2597,7 @@ bool isProductBoundedByShapeVolume(
     // Inherited logical-axis axioms can describe a nonempty iteration
     // domain even when the corresponding runtime input axis is zero.
     const auto lower = constantBound(
-        extent, /*upper=*/false, context, {.use_inherited_axioms = false});
+        extent, /*upper=*/false, context, {.use_inherited_ordering = false});
     if (lower && lower->value > 0) {
       continue;
     }
@@ -3220,7 +3220,7 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
         rhs,
         /*upper=*/false,
         context,
-        {.use_inherited_axioms = false});
+        {.use_inherited_ordering = false});
     if (!threshold_lower || threshold_lower->value <= 0 ||
         !prove::isPredicateProductInRange(rhs, denominator, dtype, context)) {
       return value;

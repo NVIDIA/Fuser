@@ -750,6 +750,18 @@ TEST_F(ExprSimplifierTest, DoubleDivKeepsUnsignedDivisorBitPatterns) {
   EXPECT_TRUE(simplifyExpr(nested)->sameAs(nested));
 }
 
+TEST_F(ExprSimplifierTest, DoubleDivKeepsMixedSignedAndUnsignedOperands) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int);
+  FusionGuard guard(&kernel);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
+  auto* three = IrBuilder::create<Val>(3L, DataType::UInt64);
+  // The outer division converts the first quotient to unsigned. Combining
+  // the divisions would instead convert the original signed numerator.
+  auto* nested = IrBuilder::divExpr(IrBuilder::divExpr(numerator, two), three);
+  EXPECT_TRUE(simplifyExpr(nested)->sameAs(nested));
+}
+
 TEST_F(ExprSimplifierTest, DoubleDivConstantProductUsesPromotedType) {
   auto x = IrBuilder::create<Val>(DataType::Int32);
   auto b = IrBuilder::create<Val>(int64_t{1} << 30, DataType::Int32);
