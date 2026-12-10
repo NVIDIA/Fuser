@@ -13,6 +13,7 @@
 #include <ir/iostream.h>
 #include <ir/utils.h>
 #include <logical_domain_map.h>
+#include <multidevice/utils.h>
 #include <ops/alias.h>
 #include <ops/arith.h>
 #include <ops/utils.h>
@@ -24,6 +25,7 @@
 #include "base.h"
 
 #include <functional>
+#include <limits>
 #include <optional>
 
 namespace nvfuser {
@@ -319,6 +321,112 @@ DynamicTransformConcretizationInfo::DynamicTransformConcretizationInfo(
     if (ext_opt == 0) {
       empty_extents_.push_back(i);
     }
+  }
+}
+
+namespace {
+
+using ReshapeInputVolumes = std::unordered_map<const TensorView*, int64_t>;
+constexpr auto reshape_input_volumes_key = "validated_reshape_input_volumes";
+
+// Restrict this check to fixed positive target shapes and direct inputs whose
+// logical sizes use the original tensor's element units.
+std::optional<int64_t> fixedReshapeVolume(
+    const TensorView* input,
+    const TensorView* output) {
+  if (!input->isFusionInput() || input->hasDeviceMesh() || isSharded(input) ||
+      !getLastDimAdjustment(input->dtype()).isTrivial()) {
+    return std::nullopt;
+  }
+  // Binding an unexpanded broadcast axis substitutes 1 for the raw tensor
+  // size, so equality of concretization keys need not distinguish an empty
+  // input from a nonempty input for that axis.
+  if (std::ranges::any_of(input->getLogicalDomain(), [](const auto* id) {
+        return id->isBroadcast() && !id->hasExpandedExtent();
+      })) {
+    return std::nullopt;
+  }
+  int64_t volume = 1;
+  for (const auto* id : output->getLogicalDomain()) {
+    const auto* size = id->extent();
+    // The scalar-shape overload of reshape casts requested sizes to Index.
+    auto* cast = dynamic_cast<const UnaryOp*>(size->definition());
+    if (cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast &&
+        size->dtype() == DataType::Index &&
+        cast->in()->dtype() == DataType::Int) {
+      size = cast->in();
+    }
+    if (!size->isConst() || !size->isIntegralScalar() ||
+        isUnsignedIntegralType(size->dtype())) {
+      return std::nullopt;
+    }
+    const auto extent = size->value().as<int64_t>();
+    if (extent <= 0 || extent > std::numeric_limits<int64_t>::max() / volume) {
+      return std::nullopt;
+    }
+    volume *= extent;
+  }
+  return volume;
+}
+
+} // namespace
+
+std::optional<int64_t> getValidatedReshapeInputVolume(const TensorView* input) {
+  auto* fusion = input->container();
+  if (!fusion->hasManaged(reshape_input_volumes_key)) {
+    return std::nullopt;
+  }
+  const auto& volumes =
+      fusion->getManaged<ReshapeInputVolumes>(reshape_input_volumes_key);
+  auto it = volumes.find(input);
+  return it == volumes.end() ? std::nullopt
+                             : std::optional<int64_t>(it->second);
+}
+
+DynamicTransformInitialInfo::ValidatedReshapeInputVolumes
+DynamicTransformInitialInfo::validateReshapeInputVolumes(
+    const KernelArgumentHolder& args) const {
+  ValidatedReshapeInputVolumes volumes;
+  const auto& inputs = fusion_->inputs();
+  for (const auto* output : dynamic_reshaped_tvs_) {
+    auto* input = output->definition()->as<ReshapeOp>()->in()->as<TensorView>();
+    const auto volume = fixedReshapeVolume(input, output);
+    if (!output->domain()->hasSymbolicAxis() || !volume) {
+      continue;
+    }
+    const auto position = std::ranges::find(inputs, input);
+    NVF_ERROR(position != inputs.end());
+    const auto index = std::distance(inputs.begin(), position);
+    const auto sizes = args[index].as<at::Tensor>().sizes();
+    // Empty reshapes are handled separately during concretization.
+    if (std::ranges::find(sizes, 0) != sizes.end()) {
+      continue;
+    }
+    // Confirm the product by dividing the known volume by each input axis.
+    // This also works when ATen does not check numel for overflow.
+    auto remaining = *volume;
+    for (const auto size : sizes) {
+      NVF_CHECK(
+          size > 0 && remaining % size == 0,
+          "Total element counts across view operation must match.");
+      remaining /= size;
+    }
+    NVF_CHECK(
+        remaining == 1,
+        "Total element counts across view operation must match.");
+    volumes.emplace_back(index, *volume);
+  }
+  return volumes;
+}
+
+void DynamicTransformInitialInfo::recordValidatedReshapeInputVolumes(
+    const ValidatedReshapeInputVolumes& validated_volumes) const {
+  ReshapeInputVolumes volumes;
+  for (const auto& [index, volume] : validated_volumes) {
+    volumes.emplace(fusion_->inputs().at(index)->as<TensorView>(), volume);
+  }
+  if (!volumes.empty()) {
+    fusion_->manage(reshape_input_volumes_key, std::move(volumes));
   }
 }
 

@@ -1336,6 +1336,26 @@ TEST_F(DynamicTransformTest, DynamicSqueezeTrivialReduction) {
   auto outputs = executor_cache.runFusionWithInputs({t0});
 
   testValidate(fusion, outputs, {t0}, __LINE__, __FILE__);
+
+  auto* runtime = executor_cache.getMostRecentKernelRuntime();
+  auto* concrete_input =
+      runtime->fusionSegments()->inputs().at(0)->as<TensorView>();
+  EXPECT_EQ(getValidatedReshapeInputVolume(concrete_input), 36);
+  EXPECT_EQ(getValidatedReshapeInputVolume(tv0), std::nullopt);
+
+  // A stride-zero tensor can exercise the exact volume check without allocating
+  // storage for the logical shape. Its element count differs by 2^32.
+  auto invalid = at::empty({1}, options)
+                     .as_strided({2, 2, 9 + (int64_t{1} << 30)}, {0, 0, 0});
+  EXPECT_THAT(
+      [&] { executor_cache.runFusionWithInputs({invalid}); },
+      ::testing::ThrowsMessage<nvfError>(::testing::HasSubstr(
+          "Total element counts across view operation must match.")));
+
+  auto same_shape = at::randn_like(t0);
+  auto reused_outputs = executor_cache.runFusionWithInputs({same_shape});
+  EXPECT_EQ(executor_cache.getMostRecentKernelRuntime(), runtime);
+  testValidate(fusion, reused_outputs, {same_shape}, __LINE__, __FILE__);
 }
 
 // Same as above but for Welford ops

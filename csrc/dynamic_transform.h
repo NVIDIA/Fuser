@@ -19,12 +19,16 @@
 #include "base.h"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace nvfuser {
 
 class Fusion;
 class DynamicTransformInitialInfoBuilder;
+
+//! The fixed element count of an input validated by FusionExecutorCache.
+std::optional<int64_t> getValidatedReshapeInputVolume(const TensorView* input);
 
 //! Initial information derived only from the symbolic Fusion without input
 //! sizes
@@ -68,6 +72,18 @@ class DynamicTransformInitialInfo {
   const std::vector<TensorView*>& getDynamicReshapedTensorViews() const {
     return dynamic_reshaped_tvs_;
   }
+
+  using ValidatedReshapeInputVolumes = std::vector<std::pair<int64_t, int64_t>>;
+
+  //! Check fixed element counts against the actual tensor arguments before
+  //! FusionExecutorCache can reuse an existing runtime for a new input shape.
+  ValidatedReshapeInputVolumes validateReshapeInputVolumes(
+      const KernelArgumentHolder& args) const;
+
+  //! Record the validated element counts by input position in the cloned
+  //! fusion.
+  void recordValidatedReshapeInputVolumes(
+      const ValidatedReshapeInputVolumes& validated_volumes) const;
 
   //! Return a vector of outputs of Resize expressions that have symbolic output
   //! IterTypes

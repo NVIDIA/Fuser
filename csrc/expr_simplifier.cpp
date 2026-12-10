@@ -10,6 +10,7 @@
 #include <debug.h>
 #include <device_lower/lower2device.h>
 #include <device_lower/pass/magic_zero.h>
+#include <dynamic_transform.h>
 #include <ir/all_nodes.h>
 #include <ir/builder.h>
 #include <ir/cloner.h>
@@ -1828,11 +1829,13 @@ std::optional<InputTensorExtent> inputTensorExtent(Val* value) {
 
 // Input binding checks constant non-broadcast extents. Their product bounds
 // the selected axis through the ATen input tensor's checked element count.
-std::optional<int64_t> staticInputExtentUpperBound(Val* value) {
+// A validated nonempty fixed reshape also bounds each input axis on its own.
+std::optional<int64_t> inputExtentUpperBound(Val* value) {
   auto extent = inputTensorExtent(value);
   if (!extent) {
     return std::nullopt;
   }
+  const auto volume = getValidatedReshapeInputVolume(extent->tensor);
   const auto max = std::numeric_limits<int64_t>::max();
   int64_t other_extents = 1;
   for (const auto& [axis, id] : enumerate(
@@ -1842,15 +1845,15 @@ std::optional<int64_t> staticInputExtentUpperBound(Val* value) {
     }
     auto* size = id->getMaybeExpandedExtent();
     if (id->isBroadcast() || !size->isConstInt()) {
-      return std::nullopt;
+      return volume;
     }
     const auto dim = size->evaluate().as<int64_t>();
     if (dim <= 0 || dim > max / other_extents) {
-      return std::nullopt;
+      return volume;
     }
     other_extents *= dim;
   }
-  return max / other_extents;
+  return std::min(max / other_extents, volume.value_or(max));
 }
 
 // Find an inclusive bound from a literal or a comparison in the context.
@@ -1875,7 +1878,7 @@ std::optional<int64_t> constantBound(
     } else if (dtype == DataType::Int32) {
       result = std::numeric_limits<int32_t>::max();
     } else if (dtype == DataType::Int) {
-      result = staticInputExtentUpperBound(value).value_or(
+      result = inputExtentUpperBound(value).value_or(
           std::numeric_limits<int64_t>::max());
     }
   } else if (auto* extremum = dynamic_cast<FOp*>(value->definition());
