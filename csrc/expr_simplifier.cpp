@@ -1758,14 +1758,79 @@ bool isProductInRange(
   const auto magnitude_bits = bits - (is_unsigned ? 0 : 1);
   const auto max = bits == 64 ? std::numeric_limits<int64_t>::max()
                               : (int64_t{1} << magnitude_bits) - 1;
-  // Folded integer constants use int64_t. Later simplification takes the
-  // absolute value of the divisor, which also rules out INT64_MIN.
+  // Folded integer constants use int64_t. Later simplification may take
+  // the absolute value of a divisor or negate a predicate term.
   const auto signed_min = bits == 64 ? -max : -max - 1;
   const auto min = is_unsigned ? 0 : signed_min;
   const auto lower = divisor > 0 ? min / divisor : max / divisor;
   const auto upper = divisor > 0 ? max / divisor : min / divisor;
   return greaterEqual(lhs, IrBuilder::create<Val>(lower), context) &&
       lessEqual(lhs, IrBuilder::create<Val>(upper), context);
+}
+
+// Find an inclusive bound from a literal or a comparison in the context.
+std::optional<int64_t> constantBound(
+    Val* value,
+    bool upper,
+    const Context& context) {
+  if (value->isConst()) {
+    return value->value().as<int64_t>();
+  }
+  std::optional<int64_t> result;
+  if (!upper &&
+      (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value))) {
+    result = 0;
+  }
+  const auto update = [&](const auto& comparisons, bool strict) {
+    for (const auto& [a, b] : comparisons) {
+      auto* subject = upper ? a : b;
+      Val* bound = upper ? b : a;
+      if (!bound->isConst() || !bound->isIntegralScalar() ||
+          isUnsignedIntegralType(bound->dtype()) || !subject->sameAs(value)) {
+        continue;
+      }
+      auto limit = bound->value().as<int64_t>();
+      if (strict) {
+        const auto extreme = upper ? std::numeric_limits<int64_t>::min()
+                                   : std::numeric_limits<int64_t>::max();
+        if (limit == extreme) {
+          continue;
+        }
+        limit += upper ? -1 : 1;
+      }
+      if (!result || (upper ? limit < *result : limit > *result)) {
+        result = limit;
+      }
+    }
+  };
+  update(context.getKnownLessEqual(), false);
+  update(context.getKnownLessThan(), true);
+  return result;
+}
+
+// The caller proves rhs >= 0. If rhs <= U, the product lies in the
+// interval spanned by zero and the two endpoints of lhs's range scaled by U.
+bool isProductInRangeWithNonNegativeRhs(
+    Val* lhs,
+    Val* rhs,
+    const Context& context) {
+  const auto dtype = promoteType(lhs->dtype(), rhs->dtype());
+  const auto rhs_lower = constantBound(rhs, false, context);
+  const auto rhs_upper = constantBound(rhs, true, context);
+  if (!rhs_lower || *rhs_lower < 0 || !rhs_upper || *rhs_upper < *rhs_lower) {
+    return false;
+  }
+  auto* multiplier = IrBuilder::create<Val>(*rhs_upper);
+  if (lhs->isConst()) {
+    return isProductInRange(lhs, multiplier, dtype, context);
+  }
+  const auto lhs_lower = constantBound(lhs, false, context);
+  const auto lhs_upper = constantBound(lhs, true, context);
+  return lhs_lower && lhs_upper &&
+      isProductInRange(
+             IrBuilder::create<Val>(*lhs_lower), multiplier, dtype, context) &&
+      isProductInRange(
+             IrBuilder::create<Val>(*lhs_upper), multiplier, dtype, context);
 }
 
 } // namespace prove
@@ -2152,9 +2217,27 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   }
   auto numerator = bop->lhs();
   auto denominator = bop->rhs();
+  const auto is_signed_integer = [](Val* factor) {
+    return factor->isIntegralScalar() &&
+        !isUnsignedIntegralType(factor->dtype());
+  };
+  if (!is_signed_integer(numerator) || !is_signed_integer(denominator) ||
+      !is_signed_integer(rhs)) {
+    return value;
+  }
   if (isValidDenominator(denominator, context) &&
       prove::isNonNegative(numerator, context) &&
       prove::isNonNegative(denominator, context)) {
+    if (!rhs->isOne() && !denominator->isOne()) {
+      // The bound on a compound operand does not cover intermediates formed
+      // by flattening a product or distributing multiplication over a sum.
+      if (isFlattenedMul(rhs) || isFlattenedMul(denominator) ||
+          isFlattenedAdd(rhs) || isFlattenedAdd(denominator) ||
+          !prove::isProductInRangeWithNonNegativeRhs(
+              rhs, denominator, context)) {
+        return value;
+      }
+    }
     auto new_rhs = maybeFlattenedOpOf(BinaryOpType::Mul, {rhs, denominator});
     auto out = IrBuilder::create<Val>(DataType::Bool);
     IrBuilder::create<BinaryOp>(BinaryOpType::LT, out, numerator, new_rhs);

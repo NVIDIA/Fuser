@@ -1182,11 +1182,63 @@ TEST_F(ExprSimplifierTest, MinMax) {
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMul) {
-  auto simplified =
-      simplifyExpr("i1 / T0.logical_size[0] < i2"_, {}, {"i1 >= 0"_});
-  auto expect = "i1 < ( i2 * T0.logical_size[0] )"_;
+  auto predicate = "i1 / T0.logical_size[0] < i2"_;
+  EXPECT_TRUE(
+      simplifyExpr(
+          predicate,
+          {},
+          {"i1 >= 0"_, "T0.logical_size[0] <= 64"_, "i2 >= -64"_, "i2 <= 64"_})
+          ->sameAs("i1 < ( i2 * T0.logical_size[0] )"_));
+  EXPECT_TRUE(simplifyExpr(predicate, {}, {"i1 >= 0"_})->sameAs(predicate));
+}
 
-  EXPECT_TRUE(simplified->sameAs(expect));
+TEST_F(ExprSimplifierTest, PredicateDivToMulWithOneConstantFactor) {
+  auto predicate = "i1 / 2 < i2"_;
+  EXPECT_TRUE(
+      simplifyExpr(predicate, {}, {"i1 >= 0"_, "i2 >= -64"_, "i2 < 65"_})
+          ->sameAs("i1 < ( i2 * 2 )"_));
+  EXPECT_TRUE(
+      simplifyExpr(predicate, {}, {"i1 >= 0"_, "i2 < 65"_})->sameAs(predicate));
+  EXPECT_TRUE(
+      simplifyExpr("i1 / i2 < 2"_, {}, {"i1 >= 0"_, "1 <= i2"_, "i2 <= 64"_})
+          ->sameAs("i1 < ( 2 * i2 )"_));
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsGroupedFactor) {
+  auto sum = "i1 / 2 < ( i2 + i3 )"_;
+  EXPECT_TRUE(simplifyExpr(sum, {}, {"i1 >= 0"_})->sameAs(sum));
+  auto product = "i1 / 2 < ( i2 * i3 )"_;
+  EXPECT_TRUE(simplifyExpr(product, {}, {"i1 >= 0"_})->sameAs(product));
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulConstantProductRange) {
+  auto check = [](DataType dtype, int64_t threshold, bool in_range) {
+    auto numerator = IrBuilder::create<Val>(dtype);
+    auto zero = IrBuilder::create<Val>(0L, dtype);
+    auto divisor = IrBuilder::create<Val>(2L, dtype);
+    auto limit = IrBuilder::create<Val>(threshold, dtype);
+    auto predicate =
+        IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), limit);
+    auto expected = in_range
+        ? IrBuilder::ltExpr(
+              numerator, IrBuilder::create<Val>(threshold * 2, dtype))
+        : predicate;
+    EXPECT_TRUE(
+        simplifyExpr(predicate, {}, {IrBuilder::geExpr(numerator, zero)})
+            ->sameAs(expected))
+        << "Threshold: " << threshold;
+  };
+
+  check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2, true);
+  check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2 + 1, false);
+  check(DataType::Int, std::numeric_limits<int64_t>::max() / 2, true);
+  check(DataType::Int, std::numeric_limits<int64_t>::max() / 2 + 1, false);
+
+  for (auto dtype : {DataType::Int32, DataType::Int}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), dtype);
+    FusionGuard guard(&kernel);
+    check(DataType::Index, int64_t{1} << 30, dtype == DataType::Int);
+  }
 }
 
 TEST_F(ExprSimplifierTest, FactorizeGcd) {
