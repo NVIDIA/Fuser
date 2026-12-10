@@ -182,8 +182,10 @@ class Context {
   Context(
       const std::list<VarInfo>& variables,
       std::vector<Val*> assumptions,
-      bool preserve_error)
-      : preserve_error_(preserve_error) {
+      bool preserve_error,
+      std::span<const GuardedAssumptions> guarded_assumptions)
+      : preserve_error_(preserve_error),
+        guarded_assumptions_(guarded_assumptions) {
     var_order_.reserve(variables.size());
     var_set_.reserve(variables.size());
     less_than_.reserve(assumptions.size());
@@ -291,6 +293,14 @@ class Context {
 
   const std::vector<std::pair<Val*, Val*>>& getRawLessEqual() const {
     return raw_less_equal_;
+  }
+
+  const std::vector<std::pair<Val*, Val*>>& getProductUpperBounds() const {
+    return product_upper_bounds_;
+  }
+
+  std::span<const GuardedAssumptions> guardedAssumptions() const {
+    return guarded_assumptions_;
   }
 
   bool areEqual(Val* lhs, Val* rhs) const {
@@ -442,6 +452,19 @@ class Context {
   }
 
   void assumeOrdered(Val* lhs, Val* rhs, bool strict, bool explicit_fact) {
+    const auto is_product = [](Val* operand) {
+      const auto* binary = dynamic_cast<BinaryOp*>(operand->definition());
+      return binary != nullptr &&
+          binary->getBinaryOpType() == BinaryOpType::Mul;
+    };
+    if (!strict && is_product(lhs) && rhs->isConstInt()) {
+      product_upper_bounds_.emplace_back(lhs, rhs);
+      if (!explicit_fact) {
+        // An axiom on a mathematical product bounds its value. In particular,
+        // a zero factor can leave an earlier multiplication unbounded.
+        return;
+      }
+    }
     auto& constraints = strict ? less_than_ : less_equal_;
     constraints.emplace_back(
         assoc_comm::flatten(lhs), assoc_comm::flatten(rhs));
@@ -450,11 +473,6 @@ class Context {
           strict ? explicit_less_than_ : explicit_less_equal_;
       explicit_constraints.push_back(constraints.back());
     }
-    const auto is_product = [](Val* operand) {
-      const auto* binary = dynamic_cast<BinaryOp*>(operand->definition());
-      return binary != nullptr &&
-          binary->getBinaryOpType() == BinaryOpType::Mul;
-    };
     if (explicit_fact && (is_product(lhs) || is_product(rhs))) {
       auto& raw_constraints = strict ? raw_less_than_ : raw_less_equal_;
       raw_constraints.emplace_back(lhs, rhs);
@@ -490,6 +508,7 @@ class Context {
 
  private:
   bool preserve_error_ = false;
+  std::span<const GuardedAssumptions> guarded_assumptions_;
   std::vector<Val*> var_order_;
   std::unordered_set<Val*> var_set_;
   std::unordered_set<Val*> unrolled_loop_index_;
@@ -499,6 +518,7 @@ class Context {
   std::vector<std::pair<Val*, Val*>> explicit_less_equal_;
   std::vector<std::pair<Val*, Val*>> raw_less_than_;
   std::vector<std::pair<Val*, Val*>> raw_less_equal_;
+  std::vector<std::pair<Val*, Val*>> product_upper_bounds_;
   DisjointSets<Val*> equalities_;
   std::unordered_map<Val*, Val*> equality_normal_forms_;
   std::unordered_map<const VectorOfUniqueEntries<Val*>*, Val*>
@@ -2475,9 +2495,27 @@ void collectProductFactors(Val* value, std::vector<Val*>& factors) {
   }
 }
 
-// Explicit comparisons can certify an existing product tree. The assumption
-// that this expression has a value applies to its original evaluation order.
-// A zero factor can hide overflow in a regrouped tree.
+// Keep a proved product in its original order through later simplifier passes.
+Val* preserveProduct(Val* product) {
+  auto* groups = preservedProductGroups(product->container());
+  if (groups == nullptr) {
+    product->container()->manage(kPreservedProductGroups, std::vector<Val*>{});
+    groups = preservedProductGroups(product->container());
+  }
+  for (auto* group : *groups) {
+    if (group->sameAs(product)) {
+      return group;
+    }
+  }
+  // The original witness may also be used in host launch calculation.
+  auto* multiply = product->definition()->as<BinaryOp>();
+  auto* grouped = IrBuilder::mulExpr(multiply->lhs(), multiply->rhs());
+  groups->push_back(grouped);
+  return grouped;
+}
+
+// Explicit assumptions can certify an evaluated product tree, including its
+// partial products in their original order.
 Val* productFromAssumptions(
     std::span<Val* const> factors,
     DataType dtype,
@@ -2486,35 +2524,32 @@ Val* productFromAssumptions(
       !factors.front()->container()->isA<kir::Kernel>()) {
     return nullptr;
   }
-  const auto& comparisons = context.getRawLessEqual();
-  for (const auto& [product, upper] : comparisons) {
+  const auto match =
+      [&](Val* product, Val* upper, const auto& is_nonnegative) -> Val* {
     auto* multiply = dynamic_cast<BinaryOp*>(product->definition());
     if (multiply == nullptr ||
         multiply->getBinaryOpType() != BinaryOpType::Mul ||
         !upper->isConstInt() || isUnsignedIntegralType(upper->dtype()) ||
         upper->evaluate().as<int64_t>() < 0 ||
         !emitsSignedInteger(product, dtype)) {
-      continue;
+      return nullptr;
     }
     std::vector<Val*> unmatched;
     collectProductFactors(product, unmatched);
     if (unmatched.size() != factors.size()) {
-      continue;
+      return nullptr;
     }
     for (auto* factor : factors) {
-      auto match = std::ranges::find_if(unmatched, [&](Val* raw) {
+      auto member = std::ranges::find_if(unmatched, [&](Val* raw) {
         return sameProductFactor(raw, factor, context);
       });
-      if (match == unmatched.end()) {
-        break;
+      if (member == unmatched.end()) {
+        return nullptr;
       }
-      unmatched.erase(match);
+      unmatched.erase(member);
     }
-    if (!unmatched.empty() ||
-        !std::ranges::any_of(comparisons, [&](const auto& lower) {
-          return lower.first->isZero() && lower.second->sameAs(product);
-        })) {
-      continue;
+    if (!is_nonnegative(product)) {
+      return nullptr;
     }
     if (factors.size() == 2 && std::ranges::all_of(factors, [&](Val* factor) {
           return emitsSignedInteger(factor, dtype) && !isFlattenedAdd(factor) &&
@@ -2522,32 +2557,41 @@ Val* productFromAssumptions(
         })) {
       return maybeFlattenedOpOf(BinaryOpType::Mul, {factors[0], factors[1]});
     }
-    auto* groups = preservedProductGroups(product->container());
-    if (groups != nullptr) {
-      for (auto* group : *groups) {
-        if (group->sameAs(product)) {
-          return group;
-        }
+    return preserveProduct(product);
+  };
+  const auto& comparisons = context.getRawLessEqual();
+  for (const auto& [product, upper] : comparisons) {
+    if (auto* result = match(product, upper, [&](Val* candidate) {
+          return std::ranges::any_of(comparisons, [&](const auto& lower) {
+            return lower.first->isZero() && lower.second->sameAs(candidate);
+          });
+        })) {
+      return result;
+    }
+  }
+  for (const auto& group : context.guardedAssumptions()) {
+    for (auto* assumption : group.assumptions) {
+      auto* comparison = assumption->definition()->as<BinaryOp>();
+      NVF_ERROR(comparison->getBinaryOpType() == BinaryOpType::LE);
+      if (auto* result =
+              match(comparison->lhs(), comparison->rhs(), [&](Val* candidate) {
+                return std::ranges::any_of(group.assumptions, [&](Val* bound) {
+                  auto* lower = bound->definition()->as<BinaryOp>();
+                  return lower->lhs()->isZero() &&
+                      lower->rhs()->sameAs(candidate);
+                });
+              })) {
+        group.on_use();
+        return result;
       }
     }
-
-    // The original witness may also be used in host launch calculation.
-    // Keep it independent of the copied device expression.
-    auto* grouped = IrBuilder::mulExpr(multiply->lhs(), multiply->rhs());
-    if (groups == nullptr) {
-      product->container()->manage(
-          kPreservedProductGroups, std::vector<Val*>{grouped});
-    } else {
-      groups->push_back(grouped);
-    }
-    return grouped;
   }
   return nullptr;
 }
 
 // On defined evaluations, a widening cast or division by a positive
-// constant does not increase the magnitude of a shape extent and keeps zero.
-Val* volumeFactorOperand(Val* factor) {
+// constant does not increase the magnitude of a factor and keeps zero.
+Val* boundedProductOperand(Val* factor) {
   if (auto* unary = dynamic_cast<UnaryOp*>(factor->definition());
       unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
       factor->dtype() == DataType::Int &&
@@ -2567,21 +2611,24 @@ Val* volumeFactorOperand(Val* factor) {
   return nullptr;
 }
 
-bool isProductBoundedByShapeVolume(
+// A product of nonnegative factors bounds products obtained by decreasing
+// factors or omitting factors of at least one. With any possibly zero factor,
+// a bound on the whole product only suffices for a single multiplication.
+bool isProductBoundedByNonnegativeProduct(
     std::span<Val* const> factors,
-    std::span<Val* const> shape,
+    std::span<Val* const> reference_factors,
     const Context& context) {
-  if (factors.size() > shape.size()) {
+  if (factors.size() > reference_factors.size()) {
     return false;
   }
-  std::vector<bool> used_axis(shape.size(), false);
+  std::vector<bool> used(reference_factors.size(), false);
   for (auto* factor : factors) {
     bool matched = false;
     for (auto* operand = factor; operand != nullptr && !matched;
-         operand = volumeFactorOperand(operand)) {
-      for (const auto& [axis, extent] : enumerate(shape)) {
-        if (!used_axis[axis] && operand->sameAs(extent)) {
-          used_axis[axis] = true;
+         operand = boundedProductOperand(operand)) {
+      for (const auto& [index, reference] : enumerate(reference_factors)) {
+        if (!used[index] && sameProductFactor(reference, operand, context)) {
+          used[index] = true;
           matched = true;
           break;
         }
@@ -2592,25 +2639,41 @@ bool isProductBoundedByShapeVolume(
     }
   }
 
-  bool may_be_empty = false;
-  for (const auto& [axis, extent] : enumerate(shape)) {
-    // Inherited logical-axis axioms can describe a nonempty iteration
-    // domain even when the corresponding runtime input axis is zero.
+  for (const auto& [index, reference] : enumerate(reference_factors)) {
     const auto lower = constantBound(
-        extent, /*upper=*/false, context, {.use_inherited_ordering = false});
-    if (lower && lower->value > 0) {
-      continue;
-    }
-    if (!used_axis[axis]) {
+        reference, /*upper=*/false, context, {.use_inherited_ordering = false});
+    const auto required = factors.size() > 2 || !used[index] ? 1 : 0;
+    if (!lower || lower->value < required) {
       return false;
     }
-    may_be_empty = true;
   }
+  return true;
+}
 
-  // A nonempty shape bounds every distinct-axis partial product. A
-  // two-factor product has no additional multiplication before a zero
-  // factor, even if an empty shape supplies no bound on the other factor.
-  return !may_be_empty || factors.size() <= 2;
+bool isProductBoundedByAxiom(
+    std::span<Val* const> factors,
+    DataType dtype,
+    const Context& context) {
+  const auto limit = dtype == DataType::Int
+      ? std::numeric_limits<int64_t>::max()
+      : std::numeric_limits<int32_t>::max();
+  for (const auto& [product, upper] : context.getProductUpperBounds()) {
+    if (isUnsignedIntegralType(upper->dtype()) ||
+        !emitsSignedInteger(product, dtype)) {
+      continue;
+    }
+    const auto bound = upper->evaluate().as<int64_t>();
+    if (bound < 0 || bound > limit) {
+      continue;
+    }
+    std::vector<Val*> reference_factors;
+    collectProductFactors(product, reference_factors);
+    if (isProductBoundedByNonnegativeProduct(
+            factors, reference_factors, context)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Identify a single executor input whose distinct axes supply the factors.
@@ -2620,7 +2683,7 @@ std::pair<TensorView*, std::vector<Val*>> getInputShape(
   Val* logical_sizes = nullptr;
   std::vector<Val*> shape;
   for (auto* operand : factors) {
-    while (auto* input = volumeFactorOperand(operand)) {
+    while (auto* input = boundedProductOperand(operand)) {
       operand = input;
     }
     const auto extent = inputTensorExtent(operand);
@@ -2652,7 +2715,7 @@ bool isProductBoundedByInputShapeVolume(
   const auto [tensor, shape] = getInputShape(factors);
   if (tensor == nullptr ||
       (!hasConcretizedNonEmptyInputShape(tensor) &&
-       !isProductBoundedByShapeVolume(factors, shape, context))) {
+       !isProductBoundedByNonnegativeProduct(factors, shape, context))) {
     return false;
   }
   factors.front()->kernel()->requireExecutorValidation();
@@ -3098,6 +3161,15 @@ Val* boundedPredicateProduct(
   }
   if (grouped && prove::arePartialProductsInRange(factors, dtype, context)) {
     return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
+  }
+  if (prove::isProductBoundedByAxiom(factors, dtype, context)) {
+    if (factors.size() == 2 || !threshold->container()->isA<kir::Kernel>()) {
+      return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
+    }
+    auto* product = IrBuilder::mulExpr(
+        assoc_comm::unflatten(threshold, context),
+        assoc_comm::unflatten(denominator, context));
+    return prove::preserveProduct(product);
   }
   // The checked tensor volume and launch limits here establish an Int64
   // bound. A narrower product needs its own proof above.
@@ -3966,8 +4038,19 @@ Val* simplifyExpr(
     const std::list<VarInfo>& variables,
     std::vector<Val*> assumptions,
     bool preserve_error) {
+  return simplifyExpr(
+      value, variables, std::move(assumptions), preserve_error, {});
+}
+
+Val* simplifyExpr(
+    Val* value,
+    const std::list<VarInfo>& variables,
+    std::vector<Val*> assumptions,
+    bool preserve_error,
+    std::span<const GuardedAssumptions> guarded_assumptions) {
   FusionGuard fg(value->fusion());
-  const Context context(variables, std::move(assumptions), preserve_error);
+  const Context context(
+      variables, std::move(assumptions), preserve_error, guarded_assumptions);
   auto logger = debug_print::createLogger(value);
 
   // nullptr -> disable nothing

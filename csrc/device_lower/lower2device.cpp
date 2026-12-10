@@ -31,6 +31,7 @@
 #include <device_lower/pass/unroll.h>
 #include <device_lower/pass/vectorize_welford.h>
 #include <device_lower/pass/warp_reduce.h>
+#include <device_lower/predicate_assumptions.h>
 #include <device_lower/utils.h>
 #include <device_lower/validation.h>
 #include <expr_simplifier.h>
@@ -267,6 +268,10 @@ kir::Kernel* GpuLower::run(bool executor_validation) {
   if (usesExecutorValidation() && assumeLogicalSizeEqualities(fusion_)) {
     kernel()->requireExecutorValidation();
   }
+  for (auto* assumption : getOutputShapeAssumptions(kernel())) {
+    kernel()->assume(assumption);
+  }
+  guarded_assumptions_ = getLaunchRangeAssumptions(*this);
 
   // Reorder expressions for loop-nest generation respecting computeAt
   // relationships

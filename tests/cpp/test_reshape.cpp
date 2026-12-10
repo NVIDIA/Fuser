@@ -1271,7 +1271,7 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
   check(PrimDataType::Int, /*checked=*/true, /*expected=*/false);
 }
 
-TEST_F(ReshapeTest, OutputVolumeRequiresPositiveOmittedAxis) {
+TEST_F(ReshapeTest, OutputVolumeUsesNativeIndexWidth) {
   EnableOptionsGuard enable_options;
   EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
   Fusion fusion;
@@ -1280,25 +1280,27 @@ TEST_F(ReshapeTest, OutputVolumeRequiresPositiveOmittedAxis) {
   fusion.addInput(input);
   fusion.addOutput(sin(input));
 
-  GpuLower lowered(&fusion, {.index_type = PrimDataType::Int});
-  auto* kernel = lowered.kernel();
-  FusionGuard kernel_guard(kernel);
-  const auto& axes =
-      kernel->inputs().front()->as<TensorView>()->getLogicalDomain();
-  auto* index = IrBuilder::create<Val>(DataType::Index);
-  auto* predicate = IrBuilder::ltExpr(
-      IrBuilder::divExpr(index, axes.at(0)->extent()), axes.at(1)->extent());
-  auto* omitted = axes.at(2)->extent();
-  const std::vector<Val*> nonnegative = {
-      IrBuilder::geExpr(omitted, kernel->zeroVal())};
-  const std::vector<Val*> positive = {
-      IrBuilder::leExpr(kernel->oneVal(), omitted)};
+  for (auto index_type : {PrimDataType::Int, PrimDataType::Int32}) {
+    GpuLower lowered(&fusion, {.index_type = index_type});
+    auto* kernel = lowered.kernel();
+    FusionGuard kernel_guard(kernel);
+    auto assumptions = getOutputShapeAssumptions(kernel);
+    if (index_type == PrimDataType::Int32) {
+      EXPECT_TRUE(assumptions.empty());
+      continue;
+    }
 
-  EXPECT_TRUE(getOutputShapeAssumptions(predicate, predicate).empty());
-  EXPECT_TRUE(
-      getOutputShapeAssumptions(predicate, predicate, nonnegative).empty());
-  EXPECT_EQ(
-      getOutputShapeAssumptions(predicate, predicate, positive).size(), 1);
+    ASSERT_EQ(assumptions.size(), 2);
+    const auto& axes =
+        kernel->outputs().front()->as<TensorView>()->getLogicalDomain();
+    auto* volume = IrBuilder::mulExpr(
+        IrBuilder::mulExpr(axes.at(0)->extent(), axes.at(1)->extent()),
+        axes.at(2)->extent());
+    auto* max = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
+    EXPECT_TRUE(assumptions.at(0)->sameAs(
+        IrBuilder::leExpr(kernel->zeroVal(), volume)));
+    EXPECT_TRUE(assumptions.at(1)->sameAs(IrBuilder::leExpr(volume, max)));
+  }
 }
 
 TEST_F(ReshapeTest, ExpandFlatten) {

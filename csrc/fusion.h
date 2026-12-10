@@ -592,6 +592,10 @@ class NVF_API Fusion : public PolymorphicBase {
     return ir_container()->axioms();
   }
 
+  void assume(Val* condition) {
+    ir_container()->assume(condition);
+  }
+
   void assumePositive(Val* val) {
     ir_container()->assumePositive(val);
   }

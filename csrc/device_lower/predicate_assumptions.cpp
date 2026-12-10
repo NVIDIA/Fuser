@@ -14,10 +14,11 @@
 #include <multidevice/utils.h>
 #include <options.h>
 
+#include <algorithm>
 #include <limits>
 #include <optional>
 #include <span>
-#include <unordered_set>
+#include <utility>
 
 namespace nvfuser {
 
@@ -72,181 +73,34 @@ std::vector<Val*> getMaterializedOutputShape(kir::Kernel* kernel, Val* output) {
   return shape;
 }
 
-bool isNativeShapeInteger(Val* value) {
-  return value->isIntegralScalar() &&
-      (value->dtype() == DataType::Index || value->dtype() == DataType::Int);
-}
-
-void collectShapeProductFactors(Val* value, std::vector<Val*>& factors) {
-  if (isNativeShapeInteger(value)) {
-    if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
-        binary != nullptr && binary->getBinaryOpType() == BinaryOpType::Mul) {
-      collectShapeProductFactors(binary->lhs(), factors);
-      collectShapeProductFactors(binary->rhs(), factors);
-      return;
-    }
-  }
-  factors.push_back(value);
-}
-
-// The matched operand does not exceed the output axis, and it is zero when
-// the axis is zero. Keep only width-preserving operations on native sizes.
-Val* shapeProductOperand(Val* value) {
-  if (auto* cast = dynamic_cast<UnaryOp*>(value->definition());
-      cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast &&
-      isNativeShapeInteger(cast->in())) {
-    return cast->in();
-  }
-  auto* binary = dynamic_cast<BinaryOp*>(value->definition());
-  if (binary != nullptr &&
-      (binary->getBinaryOpType() == BinaryOpType::Div ||
-       binary->getBinaryOpType() == BinaryOpType::CeilDiv) &&
-      isNativeShapeInteger(binary->lhs()) &&
-      isNativeShapeInteger(binary->rhs()) && binary->rhs()->isConst() &&
-      binary->rhs()->value().as<int64_t>() > 0) {
-    return binary->lhs();
-  }
-  return nullptr;
-}
-
-// Raw tensor metadata may describe zero-sized axes. Only use literal lower
-// bounds that hold explicitly in this scope to exclude an empty output.
-bool isPositiveOutputAxis(Val* extent, std::span<Val* const> assumptions) {
-  if (extent->isConst()) {
-    return extent->value().as<int64_t>() > 0;
-  }
-  return std::ranges::any_of(assumptions, [&](Val* assumption) {
-    auto* comparison = dynamic_cast<BinaryOp*>(assumption->definition());
-    if (comparison == nullptr) {
-      return false;
-    }
-    const auto op = comparison->getBinaryOpType();
-    const bool ascending = op == BinaryOpType::LT || op == BinaryOpType::LE;
-    if (!ascending && op != BinaryOpType::GT && op != BinaryOpType::GE) {
-      return false;
-    }
-    auto* subject = ascending ? comparison->rhs() : comparison->lhs();
-    auto* lower = ascending ? comparison->lhs() : comparison->rhs();
-    const bool strict = op == BinaryOpType::LT || op == BinaryOpType::GT;
-    return subject->sameAs(extent) && lower->isConst() &&
-        lower->isIntegralScalar() && !isUnsignedIntegralType(lower->dtype()) &&
-        lower->value().as<int64_t>() >= (strict ? 0 : 1);
-  });
-}
-
-bool isBoundedByOutputVolume(
-    std::span<Val* const> factors,
-    std::span<Val* const> shape,
-    std::span<Val* const> assumptions) {
-  if (factors.size() > shape.size()) {
-    return false;
-  }
-  std::vector<bool> used(shape.size(), false);
-  for (auto* factor : factors) {
-    bool matched = false;
-    for (auto* operand = factor;
-         operand != nullptr && isNativeShapeInteger(operand) && !matched;
-         operand = shapeProductOperand(operand)) {
-      for (const auto& [axis, extent] : enumerate(shape)) {
-        if (!used[axis] && operand->sameAs(extent)) {
-          used[axis] = true;
-          matched = true;
-          break;
-        }
-      }
-    }
-    if (!matched) {
-      return false;
-    }
-  }
-
-  // A zero omitted axis cannot bound the product. For more than two factors,
-  // any zero axis could hide overflow of an earlier multiplication.
-  for (const auto& [axis, extent] : enumerate(shape)) {
-    if ((factors.size() > 2 || !used[axis]) &&
-        !isPositiveOutputAxis(extent, assumptions)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::optional<std::pair<Val*, Val*>> getShapePredicateOperands(Val* value) {
-  const auto* comparison = dynamic_cast<BinaryOp*>(value->definition());
-  if (comparison == nullptr ||
-      (comparison->getBinaryOpType() != BinaryOpType::LT &&
-       comparison->getBinaryOpType() != BinaryOpType::GT)) {
-    return std::nullopt;
-  }
-  const bool less_than = comparison->getBinaryOpType() == BinaryOpType::LT;
-  auto* threshold = less_than ? comparison->rhs() : comparison->lhs();
-  auto* quotient = less_than ? comparison->lhs() : comparison->rhs();
-  const auto* div = dynamic_cast<BinaryOp*>(quotient->definition());
-  if (div == nullptr || div->getBinaryOpType() != BinaryOpType::Div ||
-      !isNativeShapeInteger(threshold) || !isNativeShapeInteger(div->rhs()) ||
-      threshold->isOne() || div->rhs()->isOne() ||
-      (threshold->isConstScalar() && div->rhs()->isConstScalar())) {
-    return std::nullopt;
-  }
-  return std::pair{threshold, div->rhs()};
-}
-
 } // namespace
 
-std::vector<std::vector<Val*>> getOutputShapeAssumptions(
-    Val* original,
-    Val* simplified,
-    std::span<Val* const> assumptions) {
-  auto* kernel = dynamic_cast<kir::Kernel*>(original->container());
-  if (kernel == nullptr || kernel->indexType() != PrimDataType::Int) {
+std::vector<Val*> getOutputShapeAssumptions(kir::Kernel* kernel) {
+  if (kernel->indexType() != PrimDataType::Int) {
     return {};
   }
-  std::vector<std::vector<Val*>> candidates;
-  std::vector<Val*> pending{simplified, original};
-  std::unordered_set<Val*> visited;
-  std::vector<std::pair<Val*, Val*>> products;
-  while (!pending.empty()) {
-    auto* value = pending.back();
-    pending.pop_back();
-    if (!value->isScalar() || !visited.insert(value).second) {
-      continue;
-    }
-    if (const auto operands = getShapePredicateOperands(value)) {
-      products.push_back(*operands);
-    }
-    if (auto* def = value->definition()) {
-      pending.insert(pending.end(), def->inputs().begin(), def->inputs().end());
-    }
-  }
-  if (products.empty()) {
-    return {};
-  }
+
+  FusionGuard guard(kernel);
+  std::vector<Val*> assumptions;
   for (auto* output : kernel->outputs()) {
     auto shape = getMaterializedOutputShape(kernel, output);
-    if (shape.empty()) {
+    const auto first_symbolic = std::ranges::find_if(
+        shape, [](Val* extent) { return !extent->isConst(); });
+    if (first_symbolic == shape.end()) {
       continue;
     }
-    std::vector<Val*> bounds;
-    for (const auto& [threshold, divisor] : products) {
-      std::vector<Val*> factors;
-      collectShapeProductFactors(threshold, factors);
-      collectShapeProductFactors(divisor, factors);
-      if (!isBoundedByOutputVolume(factors, shape, assumptions)) {
-        continue;
-      }
-      auto* product = IrBuilder::mulExpr(threshold, divisor);
-      // A valid output tensor has a nonnegative logical element count
-      // representable in int64_t.
-      auto* zero = kernel->zeroVal();
-      auto* max = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
-      bounds.push_back(IrBuilder::geExpr(product, zero));
-      bounds.push_back(IrBuilder::leExpr(product, max));
+    // Start with a symbolic axis to avoid folding a literal prefix. That
+    // prefix could overflow even when an empty output has zero volume.
+    std::iter_swap(shape.begin(), first_symbolic);
+    auto* volume = shape.front();
+    for (auto* extent : std::span(shape).subspan(1)) {
+      volume = IrBuilder::mulExpr(volume, extent);
     }
-    if (!bounds.empty()) {
-      candidates.push_back(std::move(bounds));
-    }
+    auto* max = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
+    assumptions.push_back(IrBuilder::leExpr(kernel->zeroVal(), volume));
+    assumptions.push_back(IrBuilder::leExpr(volume, max));
   }
-  return candidates;
+  return assumptions;
 }
 
 namespace {
@@ -370,39 +224,6 @@ Val* checkLaunchExpression(
   return IrBuilder::addExpr(IrBuilder::divExpr(lhs, rhs), round_up);
 }
 
-// A comparison can expose its division only after algebraic simplification.
-// Let the prover match the exact factors, including any known aliases.
-bool hasDivisionComparison(Val* original, Val* simplified) {
-  bool division = false;
-  bool comparison = false;
-  std::vector<Val*> pending{simplified, original};
-  std::unordered_set<Val*> visited;
-  while (!pending.empty()) {
-    auto* value = pending.back();
-    pending.pop_back();
-    if (!value->isScalar() || !visited.insert(value).second) {
-      continue;
-    }
-    auto* definition = value->definition();
-    if (definition == nullptr) {
-      continue;
-    }
-    if (auto* binary = dynamic_cast<BinaryOp*>(definition)) {
-      const auto op = binary->getBinaryOpType();
-      division |= op == BinaryOpType::Div && isSignedScalar(value);
-      comparison |= op == BinaryOpType::LT || op == BinaryOpType::GT;
-      if (division && comparison) {
-        return true;
-      }
-    }
-    pending.insert(
-        pending.end(),
-        definition->inputs().begin(),
-        definition->inputs().end());
-  }
-  return false;
-}
-
 void collectGroupedProducts(Val* product, std::vector<Val*>& products) {
   auto* mul = getBinary(product, BinaryOpType::Mul);
   if (mul == nullptr ||
@@ -437,22 +258,18 @@ std::optional<int64_t> launchTileUpperBound(Val* tile) {
   return std::nullopt;
 }
 
-struct LaunchRangeAssumptions {
-  std::vector<Val*> assumptions;
-  std::vector<Val*> launch_checks;
-};
-
 void appendLaunchAssumptions(
     Val* extent,
-    std::vector<LaunchRangeAssumptions>& assumptions) {
+    GpuLower& lower,
+    std::vector<GuardedAssumptions>& assumptions) {
   if (!isSignedScalar(extent)) {
     return;
   }
   if (auto* maximum = getBinary(extent, BinaryOpType::Max);
       maximum != nullptr && isSignedScalar(maximum->lhs()) &&
       isSignedScalar(maximum->rhs())) {
-    appendLaunchAssumptions(maximum->lhs(), assumptions);
-    appendLaunchAssumptions(maximum->rhs(), assumptions);
+    appendLaunchAssumptions(maximum->lhs(), lower, assumptions);
+    appendLaunchAssumptions(maximum->rhs(), lower, assumptions);
     return;
   }
   constexpr auto max = std::numeric_limits<int64_t>::max();
@@ -474,12 +291,11 @@ void appendLaunchAssumptions(
     return;
   }
 
-  LaunchRangeAssumptions result;
+  std::vector<Val*> launch_checks;
   std::vector<Val*> products;
   collectGroupedProducts(product, products);
   if (!products.empty()) {
-    if (checkLaunchExpression(product, result.launch_checks, limit) ==
-        nullptr) {
+    if (checkLaunchExpression(product, launch_checks, limit) == nullptr) {
       return;
     }
   } else {
@@ -489,9 +305,10 @@ void appendLaunchAssumptions(
         (lhs->isConst() && rhs->isConst())) {
       return;
     }
-    result.launch_checks.push_back(launchProductFits(lhs, rhs, limit));
+    launch_checks.push_back(launchProductFits(lhs, rhs, limit));
     products = {product};
   }
+  GuardedAssumptions result;
   for (auto* witness : products) {
     result.assumptions.push_back(
         IrBuilder::leExpr(IrBuilder::create<Val>(0L), witness));
@@ -499,65 +316,31 @@ void appendLaunchAssumptions(
     result.assumptions.push_back(
         IrBuilder::leExpr(witness, IrBuilder::create<Val>(upper)));
   }
-  assumptions.push_back(std::move(result));
-}
-
-std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
-    GpuLower& lower,
-    Val* original,
-    Val* simplified) {
-  if (!lower.usesExecutorValidation() || lower.indexType() != DataType::Int ||
-      isOptionEnabled(EnableOption::HostIrJit)) {
-    return {};
-  }
-  if (!hasDivisionComparison(original, simplified)) {
-    return {};
-  }
-  const auto& dimensions = lower.info().parallelDimensionMap();
-  std::vector<LaunchRangeAssumptions> assumptions;
-  for (auto axis :
-       {ParallelType::BIDx, ParallelType::BIDy, ParallelType::BIDz}) {
-    if (auto* extent = dimensions.getRaw(axis)) {
-      appendLaunchAssumptions(extent, assumptions);
+  result.on_use = [&lower, checks = std::move(launch_checks)]() mutable {
+    for (auto* check : checks) {
+      lower.requireLaunchExtent(check);
     }
-  }
-  return assumptions;
+    checks.clear();
+  };
+  assumptions.push_back(std::move(result));
 }
 
 } // namespace
 
-Val* simplifyWithPredicateAssumptions(
-    GpuLower& lowered,
-    Val* value,
-    const std::list<VarInfo>& variables,
-    std::vector<Val*> assumptions) {
-  auto* simplified = simplifyExpr(value, variables, assumptions);
-  const auto useAssumptions = [&](const std::vector<Val*>& facts) {
-    const auto previous_size = assumptions.size();
-    assumptions.insert(assumptions.end(), facts.begin(), facts.end());
-    auto* candidate = simplifyExpr(value, variables, assumptions);
-    if (candidate->sameAs(simplified)) {
-      assumptions.resize(previous_size);
-      return false;
-    }
-    simplified = candidate;
-    return true;
-  };
-  for (const auto& facts :
-       getOutputShapeAssumptions(value, simplified, assumptions)) {
-    useAssumptions(facts);
+std::vector<GuardedAssumptions> getLaunchRangeAssumptions(GpuLower& lower) {
+  if (!lower.usesExecutorValidation() || lower.indexType() != DataType::Int ||
+      isOptionEnabled(EnableOption::HostIrJit)) {
+    return {};
   }
-  // Register the launch checks only when the scoped facts change the result.
-  // A proof can remove its own witness by folding a predicate.
-  for (const auto& packet :
-       getLaunchRangeAssumptions(lowered, value, simplified)) {
-    if (useAssumptions(packet.assumptions)) {
-      for (auto* check : packet.launch_checks) {
-        lowered.requireLaunchExtent(check);
-      }
+  const auto& dimensions = lower.info().parallelDimensionMap();
+  std::vector<GuardedAssumptions> assumptions;
+  for (auto axis :
+       {ParallelType::BIDx, ParallelType::BIDy, ParallelType::BIDz}) {
+    if (auto* extent = dimensions.getRaw(axis)) {
+      appendLaunchAssumptions(extent, lower, assumptions);
     }
   }
-  return simplified;
+  return assumptions;
 }
 
 } // namespace nvfuser

@@ -1378,6 +1378,72 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOrderedProductAssumption) {
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->isTrue());
 }
 
+TEST_F(ExprSimplifierTest, PredicateProductUsesGuardOnlyWhenNeeded) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int);
+  FusionGuard guard(&kernel);
+  auto* index = IrBuilder::create<Val>(DataType::Index);
+  auto* first = IrBuilder::create<Val>(DataType::Index);
+  auto* second = IrBuilder::create<Val>(DataType::Index);
+  auto* product = IrBuilder::mulExpr(first, second);
+  auto* predicate = IrBuilder::ltExpr(IrBuilder::divExpr(index, first), second);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(index, kernel.zeroVal()),
+      IrBuilder::gtExpr(first, kernel.zeroVal())};
+
+  int guards_used = 0;
+  const std::vector<GuardedAssumptions> guarded = {{
+      {IrBuilder::leExpr(kernel.zeroVal(), product),
+       IrBuilder::leExpr(product, IrBuilder::create<Val>(100L))},
+      [&] { ++guards_used; },
+  }};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions, false, guarded)
+                  ->sameAs(IrBuilder::ltExpr(
+                      index, IrBuilder::mulExpr(second, first))));
+  EXPECT_EQ(guards_used, 1);
+
+  auto bounded = assumptions;
+  bounded.push_back(IrBuilder::leExpr(first, IrBuilder::create<Val>(10L)));
+  bounded.push_back(IrBuilder::leExpr(second, IrBuilder::create<Val>(10L)));
+  bounded.push_back(IrBuilder::geExpr(second, kernel.zeroVal()));
+  EXPECT_TRUE(simplifyExpr(predicate, {}, bounded, false, guarded)
+                  ->sameAs(IrBuilder::ltExpr(
+                      index, IrBuilder::mulExpr(second, first))));
+  EXPECT_EQ(guards_used, 1);
+}
+
+TEST_F(ExprSimplifierTest, PredicateProductUsesOrdinaryProductBounds) {
+  auto* index = IrBuilder::create<Val>(DataType::Int);
+  auto* first = IrBuilder::create<Val>(DataType::Int);
+  auto* second = IrBuilder::create<Val>(DataType::Int);
+  auto* outer = IrBuilder::create<Val>(DataType::Int);
+  auto* limit = IrBuilder::create<Val>(100L);
+  auto* four = IrBuilder::create<Val>(4L, DataType::Int);
+  auto* threshold = IrBuilder::ceilDivExpr(second, four);
+  auto* volume = IrBuilder::mulExpr(IrBuilder::mulExpr(first, second), outer);
+
+  auto* zero = FusionGuard::getCurFusion()->zeroVal();
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(index, first), threshold);
+  std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(index, zero),
+      IrBuilder::gtExpr(first, zero),
+      IrBuilder::geExpr(second, zero),
+      IrBuilder::geExpr(outer, zero),
+      IrBuilder::leExpr(volume, limit)};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+
+  assumptions.push_back(IrBuilder::gtExpr(outer, zero));
+  auto* result = simplifyExpr(predicate, {}, assumptions);
+  EXPECT_TRUE(result->definition()->as<BinaryOp>()->lhs()->sameAs(index));
+
+  auto* grouped = IrBuilder::ltExpr(
+      IrBuilder::divExpr(index, first), IrBuilder::mulExpr(second, outer));
+  EXPECT_TRUE(simplifyExpr(grouped, {}, assumptions)->sameAs(grouped));
+  assumptions.push_back(IrBuilder::gtExpr(second, zero));
+  result = simplifyExpr(grouped, {}, assumptions);
+  EXPECT_TRUE(result->definition()->as<BinaryOp>()->lhs()->sameAs(index));
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
   EnableOptionsGuard enable_options;
   EnableOptionsGuard::getCurOptions().set(EnableOption::HostIrJit);
@@ -1412,14 +1478,10 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
       IrBuilder::gtExpr(threshold, kernel->zeroVal())};
 
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
-  const auto output_assumptions =
-      getOutputShapeAssumptions(predicate, predicate, assumptions);
-  ASSERT_EQ(output_assumptions.size(), 1);
-  auto scoped_assumptions = assumptions;
-  const auto& bounds = output_assumptions.front();
-  scoped_assumptions.insert(
-      scoped_assumptions.end(), bounds.begin(), bounds.end());
-  auto* simplified = simplifyExpr(predicate, {}, scoped_assumptions);
+  for (auto* axiom : getOutputShapeAssumptions(kernel)) {
+    kernel->assume(axiom);
+  }
+  auto* simplified = simplifyExpr(predicate, {}, assumptions);
   auto* comparison = simplified->definition()->as<BinaryOp>();
   EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
   EXPECT_EQ(

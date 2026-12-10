@@ -7,7 +7,6 @@
 // clang-format on
 #include <device_lower/lower2device.h>
 #include <device_lower/pass/magic_zero.h>
-#include <device_lower/predicate_assumptions.h>
 #include <expr_simplifier.h>
 #include <ir/utils.h>
 #include <iter_visitor.h>
@@ -362,11 +361,12 @@ std::vector<Val*> getAssumptions(const std::vector<kir::ForLoop*>& loops) {
 Val* CommonScalarMap::hoistScalar(
     Val* value,
     const std::vector<kir::ForLoop*>& loops) {
-  value = simplifyWithPredicateAssumptions(
-      *GpuLower::current(),
+  value = simplifyExpr(
       value,
       getVariableInfo(value, loops),
-      getAssumptions(loops));
+      getAssumptions(loops),
+      /*preserve_error=*/false,
+      GpuLower::current()->guardedAssumptions());
   std::vector<Val*> seen_subexprs;
   return hoistScalarImpl(
              value,

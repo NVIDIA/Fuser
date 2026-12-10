@@ -7,27 +7,22 @@
 // clang-format on
 #pragma once
 
-#include <list>
-#include <span>
 #include <vector>
 
 namespace nvfuser {
 
 class GpuLower;
 class Val;
-struct VarInfo;
+struct GuardedAssumptions;
 
-// Each set uses the logical element count of one output tensor.
-std::vector<std::vector<Val*>> getOutputShapeAssumptions(
-    Val* original,
-    Val* simplified,
-    std::span<Val* const> assumptions = {});
+namespace kir {
+class Kernel;
+} // namespace kir
 
-// Use scoped shape and launch facts and record any checks the result requires.
-Val* simplifyWithPredicateAssumptions(
-    GpuLower& lowered,
-    Val* value,
-    const std::list<VarInfo>& variables,
-    std::vector<Val*> assumptions);
+// Bounds on the logical element count of each materialized output.
+std::vector<Val*> getOutputShapeAssumptions(kir::Kernel* kernel);
+
+// Bounds on raw grid products, activated by any proof that uses them.
+std::vector<GuardedAssumptions> getLaunchRangeAssumptions(GpuLower& lower);
 
 } // namespace nvfuser

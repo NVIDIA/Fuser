@@ -349,6 +349,12 @@ void IrContainer::lazyInitAxioms() {
   }
 }
 
+void IrContainer::assume(Val* condition) {
+  NVF_ERROR(condition->container() == parent() && condition->isABool());
+  lazyInitAxioms();
+  axioms_->push_back(condition);
+}
+
 void IrContainer::assumePositive(Val* val) {
   NVF_ERROR(val->container() == this->parent());
   lazyInitAxioms();
