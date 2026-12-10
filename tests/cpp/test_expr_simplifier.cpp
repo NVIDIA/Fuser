@@ -1190,6 +1190,118 @@ TEST_F(ExprSimplifierTest, MinMax) {
                   ->sameAs("ceilDiv( T0.logical_size[0] , 128 ) * 4"_));
 }
 
+TEST_F(ExprSimplifierTest, ScalarEqualityAssumptions) {
+  auto* x = IrBuilder::create<NamedScalar>("equality_x", DataType::Int);
+  auto* x_copy = IrBuilder::create<NamedScalar>("equality_x", DataType::Int);
+  auto* y = IrBuilder::create<Val>(DataType::Int);
+  auto* z = IrBuilder::create<Val>(DataType::Int);
+  auto* seven = IrBuilder::create<Val>(7L);
+  auto* eight = IrBuilder::create<Val>(8L);
+  ASSERT_NE(x, x_copy);
+  ASSERT_TRUE(x->sameAs(x_copy));
+
+  const std::vector<Val*> assumptions = {
+      IrBuilder::logicalAndExpr(
+          IrBuilder::eqExpr(x, y), IrBuilder::eqExpr(y, z)),
+      IrBuilder::eqExpr(z, seven)};
+  EXPECT_TRUE(
+      simplifyExpr(IrBuilder::eqExpr(x_copy, z), {}, assumptions)->isTrue());
+  EXPECT_TRUE(
+      simplifyExpr(IrBuilder::neExpr(x_copy, z), {}, assumptions)->isFalse());
+  EXPECT_TRUE(
+      simplifyExpr(IrBuilder::leExpr(x_copy, z), {}, assumptions)->isTrue());
+  EXPECT_TRUE(
+      simplifyExpr(IrBuilder::ltExpr(x_copy, z), {}, assumptions)->isFalse());
+  EXPECT_TRUE(simplifyExpr(IrBuilder::ltExpr(x_copy, eight), {}, assumptions)
+                  ->isTrue());
+}
+
+TEST_F(ExprSimplifierTest, ScalarEqualityBoundsPreserveProductOperands) {
+  auto* numerator = IrBuilder::create<Val>(DataType::Int);
+  auto* divisor = IrBuilder::create<Val>(DataType::Int);
+  auto* equivalent = IrBuilder::create<Val>(DataType::Int);
+  auto* alias_bound = IrBuilder::create<Val>(DataType::Int);
+  auto* threshold = IrBuilder::create<Val>(3L);
+  auto* zero = IrBuilder::create<Val>(0L);
+  auto* one = IrBuilder::create<Val>(1L);
+  auto* eight = IrBuilder::create<Val>(8L);
+  auto* capped = IrBuilder::minExpr(alias_bound, eight);
+  auto* comparison =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(numerator, zero),
+      IrBuilder::geExpr(equivalent, one),
+      IrBuilder::eqExpr(divisor, equivalent),
+      IrBuilder::eqExpr(equivalent, capped)};
+  auto* result = simplifyExpr(comparison, {}, assumptions)->definition();
+  auto* less_than = dynamic_cast<BinaryOp*>(result);
+  ASSERT_NE(less_than, nullptr);
+  EXPECT_EQ(less_than->getBinaryOpType(), BinaryOpType::LT);
+  EXPECT_TRUE(less_than->lhs()->sameAs(numerator));
+  auto* product = dynamic_cast<BinaryOp*>(less_than->rhs()->definition());
+  ASSERT_NE(product, nullptr);
+  EXPECT_EQ(product->getBinaryOpType(), BinaryOpType::Mul);
+  EXPECT_TRUE(
+      product->lhs()->sameAs(divisor) || product->rhs()->sameAs(divisor));
+}
+
+TEST_F(ExprSimplifierTest, ScalarEqualityMatchesIntegerFactors) {
+  auto* other = IrBuilder::create<Val>(DataType::Int);
+  auto* factor = IrBuilder::create<Val>(DataType::Int);
+  auto* denominator = IrBuilder::create<Val>(DataType::Int);
+  auto* product = IrBuilder::mulExpr(other, factor);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::eqExpr(factor, denominator),
+      IrBuilder::gtExpr(denominator, IrBuilder::create<Val>(0L))};
+  EXPECT_TRUE(
+      simplifyExpr(
+          IrBuilder::divExpr(product, denominator), {}, assumptions, true)
+          ->sameAs(other));
+  EXPECT_TRUE(
+      simplifyExpr(
+          IrBuilder::modExpr(product, denominator), {}, assumptions, true)
+          ->isZeroInt());
+}
+
+TEST_F(ExprSimplifierTest, ScalarEqualityRejectsIncompatibleDomains) {
+  auto* index = IrBuilder::create<Val>(DataType::Int32);
+  for (const auto& dtype : {DataType::Int, DataType::Double}) {
+    auto* other = IrBuilder::create<Val>(dtype);
+    auto* equality = IrBuilder::eqExpr(index, other);
+    EXPECT_TRUE(simplifyExpr(equality, {}, {equality})->sameAs(equality));
+  }
+}
+
+TEST_F(ExprSimplifierTest, ScalarEqualityKeepsLogicalAndPackedBoundsSeparate) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* threshold = "T0.logical_size[0]"_;
+  auto* alias = IrBuilder::create<Val>(DataType::Index);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* three = IrBuilder::create<Val>(3L, DataType::Index);
+  auto* ten = IrBuilder::create<Val>(10L, DataType::Index);
+  auto* minus_ten = IrBuilder::create<Val>(-10L, DataType::Index);
+  auto* equality = IrBuilder::eqExpr(threshold, alias);
+  kernel.assumePositive(threshold);
+  EXPECT_TRUE(simplifyExpr(equality, {}, {equality})->sameAs(equality));
+  EXPECT_NO_THROW(simplifyExpr(
+      alias, {}, {IrBuilder::leExpr(threshold, kernel.zeroVal())}));
+
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, three), threshold);
+  std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(numerator, kernel.zeroVal())};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+
+  assumptions.push_back(IrBuilder::leExpr(threshold, ten));
+  assumptions.push_back(IrBuilder::geExpr(threshold, minus_ten));
+  auto* simplified = simplifyExpr(predicate, {}, assumptions);
+  auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMul) {
   auto predicate = "i1 / T0.logical_size[0] < i2"_;
   EXPECT_TRUE(

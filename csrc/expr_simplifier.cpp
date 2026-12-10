@@ -10,6 +10,7 @@
 #include <debug.h>
 #include <device_lower/lower2device.h>
 #include <device_lower/pass/magic_zero.h>
+#include <disjoint_set.h>
 #include <dynamic_transform.h>
 #include <ir/all_nodes.h>
 #include <ir/builder.h>
@@ -168,6 +169,12 @@ namespace assoc_comm {
 Val* flatten(Val* value);
 } // namespace assoc_comm
 
+namespace prove {
+DataType resolveIndexDtype(DataType dtype, const Fusion* fusion);
+bool hasNarrowTensorMetadata(Val* value);
+bool emitsSignedInteger(Val* value, DataType expected);
+} // namespace prove
+
 // An ordered mapping of variable -> VarInfo
 class Context {
  public:
@@ -191,59 +198,60 @@ class Context {
       var_order_.emplace_back(var);
       var_set_.emplace(var);
     }
-    // decompose a && b in assumptions as a and b
-    const auto& axioms = FusionGuard::getCurFusion()->axioms();
-    assumptions.insert(assumptions.end(), axioms.begin(), axioms.end());
-    while (!assumptions.empty()) {
-      auto back = assumptions.back();
-      assumptions.pop_back();
-      auto bop = dynamic_cast<BinaryOp*>(back->definition());
-      if (bop == nullptr ||
-          bop->getBinaryOpType() != BinaryOpType::LogicalAnd) {
-        assume(back);
-      } else {
-        assumptions.push_back(bop->lhs());
-        assumptions.push_back(bop->rhs());
-      }
-    }
-
+    assumeAll(FusionGuard::getCurFusion()->axioms(), false);
+    assumeAll(std::move(assumptions), true);
     validateConsistency();
   }
 
-  void validateConsistency() const {
-    // Check for obvious contradictions. Could have helped debugging #1572.
-    // Let me know if there's a subquadratic way to check this. `Val*` equality
-    // was't sufficient, so I had to call `sameAs` instead.
-    for (const auto& [a, b] : getKnownLessThan()) {
-      for (const auto& [x, y] : getKnownLessThan()) {
-        // a < b && b < a is impossible.
+  void validateConsistency() {
+    for (const auto& set : equalities_.disjointSets()) {
+      Val* literal = nullptr;
+      for (auto* member : *set) {
+        auto* value = equalityProofOperand(member);
+        if (!value->isConst()) {
+          continue;
+        }
         NVF_ERROR(
-            !(x->sameAs(b) && y->sameAs(a)),
-            "Found two contradicting assumptions: ",
-            a->toString(),
-            " < ",
-            b->toString(),
+            literal == nullptr || literal->value() == value->value(),
+            "Found conflicting scalar equality assumptions: ",
+            literal == nullptr ? "" : literal->toString(),
             " and ",
-            x->toString(),
-            " < ",
-            y->toString(),
-            " both exist.");
+            value->toString());
+        literal = value;
       }
-
-      for (const auto& [x, y] : getKnownLessEqual()) {
-        // a < b && b <= a is impossible.
-        NVF_ERROR(
-            !(x->sameAs(b) && y->sameAs(a)),
-            "Found two contradicting assumptions: ",
-            a->toString(),
-            " <= ",
-            b->toString(),
-            " and ",
-            x->toString(),
-            " < ",
-            y->toString(),
-            " both exist.");
+      if (literal != nullptr) {
+        equality_literals_.emplace(set.get(), literal);
       }
+    }
+    // Inherited logical shape axioms and explicit device facts describe
+    // different values after Index32 packing. Do not compare those bounds.
+    const auto check = [&](const auto& less_than,
+                           const auto& less_equal,
+                           bool explicit_facts) {
+      for (const auto& [a, b] : less_than) {
+        if (!explicit_facts &&
+            (dependsOnPackedMetadata(a) || dependsOnPackedMetadata(b))) {
+          continue;
+        }
+        const auto check_reverse = [&](const auto& comparisons) {
+          for (const auto& [x, y] : comparisons) {
+            NVF_ERROR(
+                !(areEqual(x, b) && areEqual(y, a)),
+                "Found contradicting scalar assumptions involving ",
+                a->toString(),
+                " and ",
+                b->toString());
+          }
+        };
+        check_reverse(less_than);
+        check_reverse(less_equal);
+      }
+    };
+    check(less_than_, less_equal_, false);
+    if (FusionGuard::getCurFusion()->isA<kir::Kernel>() &&
+        FusionGuard::getCurFusion()->as<kir::Kernel>()->indexType() ==
+            DataType::Int32) {
+      check(explicit_less_than_, explicit_less_equal_, true);
     }
   }
 
@@ -275,29 +283,207 @@ class Context {
     return less_equal_;
   }
 
+  const std::vector<std::pair<Val*, Val*>>& getExplicitLessThan() const {
+    return explicit_less_than_;
+  }
+
+  const std::vector<std::pair<Val*, Val*>>& getExplicitLessEqual() const {
+    return explicit_less_equal_;
+  }
+
+  const std::vector<std::pair<Val*, Val*>>& getRawLessEqual() const {
+    return raw_less_equal_;
+  }
+
+  bool hasScalarEqualities() const {
+    return equalities_.size() != 0;
+  }
+
+  bool areEqual(Val* lhs, Val* rhs) const {
+    if (lhs->sameAs(rhs)) {
+      return true;
+    }
+    const auto* lhs_set = equivalentValues(lhs);
+    return lhs_set != nullptr && lhs_set == equivalentValues(rhs);
+  }
+
+  const VectorOfUniqueEntries<Val*>* equivalentValues(Val* value) const {
+    if (equalities_.size() == 0) {
+      return nullptr;
+    }
+    const auto exact = equalities_.find(value);
+    if (exact != equalities_.end()) {
+      return exact->second.get();
+    }
+    const auto cached = equality_lookup_.find(value);
+    if (cached != equality_lookup_.end()) {
+      return cached->second;
+    }
+    auto* member = findEqualityOperand(value);
+    const auto* set =
+        member == nullptr ? nullptr : &equalities_.getDisjointSetOf(member);
+    equality_lookup_.emplace(value, set);
+    return set;
+  }
+
+  Val* equalityProofOperand(Val* member) const {
+    const auto normalized = equality_normal_forms_.find(member);
+    return normalized == equality_normal_forms_.end() ? member
+                                                      : normalized->second;
+  }
+
+  Val* equalConstant(Val* value) const {
+    const auto* set = equivalentValues(value);
+    if (set != nullptr) {
+      const auto literal = equality_literals_.find(set);
+      if (literal != equality_literals_.end()) {
+        return literal->second;
+      }
+    }
+    return value;
+  }
+
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_than_cache_;
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_equal_cache_;
 
  private:
-  void assume(Val* a) {
+  static bool dependsOnPackedMetadata(Val* value) {
+    return value->container()->isA<kir::Kernel>() &&
+        value->kernel()->indexType() == DataType::Int32 &&
+        prove::hasNarrowTensorMetadata(value);
+  }
+
+  static bool compatibleEqualityOperands(Val* lhs, Val* rhs) {
+    if (lhs->container() != rhs->container() || !lhs->isIntegralScalar() ||
+        !rhs->isIntegralScalar() || isUnsignedIntegralType(lhs->dtype()) ||
+        isUnsignedIntegralType(rhs->dtype())) {
+      return false;
+    }
+    const auto dtype = prove::resolveIndexDtype(lhs->dtype(), lhs->container());
+    if (dtype != prove::resolveIndexDtype(rhs->dtype(), rhs->container())) {
+      return false;
+    }
+    const auto fits = [&](Val* value) {
+      if (!value->isConst() || dtype == DataType::Int) {
+        return true;
+      }
+      // Unresolved Index can lower to 32 bits.
+      const auto bits = dtype == DataType::Index ? 32 : dataTypeSizeBit(dtype);
+      const auto max = (int64_t{1} << (bits - 1)) - 1;
+      const auto literal = value->value().as<int64_t>();
+      return literal >= -max - 1 && literal <= max;
+    };
+    return fits(lhs) && fits(rhs);
+  }
+
+  Val* findEqualityOperand(Val* value) const {
+    const auto exact = equalities_.find(value);
+    if (exact != equalities_.end()) {
+      return value;
+    }
+    for (const auto& set : equalities_.disjointSets()) {
+      for (auto* member : *set) {
+        if (!compatibleEqualityOperands(value, member)) {
+          continue;
+        }
+        auto* normalized = equalityProofOperand(member);
+        if (member->sameAs(value) ||
+            (normalized != member && normalized->sameAs(value))) {
+          return member;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  void assumeEquality(Val* lhs, Val* rhs) {
+    if (!compatibleEqualityOperands(lhs, rhs)) {
+      return;
+    }
+    const auto dtype = prove::resolveIndexDtype(lhs->dtype(), lhs->container());
+    if ((lhs->container()->isA<kir::Kernel>() || dtype == DataType::Index) &&
+        (!prove::emitsSignedInteger(lhs, dtype) ||
+         !prove::emitsSignedInteger(rhs, dtype))) {
+      return;
+    }
+    if (dependsOnPackedMetadata(lhs) || dependsOnPackedMetadata(rhs)) {
+      // A logical extent equality can be recorded before metadata is packed.
+      // It does not equate signed device values after narrowing.
+      return;
+    }
+    const auto record = [&](Val* value) {
+      if (auto* member = findEqualityOperand(value)) {
+        return member;
+      }
+      // Keep the original operand in the class. The flattened expression
+      // is only a lookup key for the simplifier's working representation.
+      auto* normalized = assoc_comm::flatten(value);
+      if (normalized != value &&
+          compatibleEqualityOperands(value, normalized)) {
+        equality_normal_forms_.emplace(value, normalized);
+      }
+      return value;
+    };
+    auto* left_member = record(lhs);
+    auto* right_member = record(rhs);
+    equalities_.mapEntries(left_member, right_member);
+  }
+
+  void assumeAll(std::vector<Val*> assumptions, bool explicit_fact) {
+    // Decompose a && b into the two assumptions.
+    while (!assumptions.empty()) {
+      auto* value = assumptions.back();
+      assumptions.pop_back();
+      auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+      if (binary != nullptr &&
+          binary->getBinaryOpType() == BinaryOpType::LogicalAnd) {
+        assumptions.push_back(binary->lhs());
+        assumptions.push_back(binary->rhs());
+      } else {
+        assume(value, explicit_fact);
+      }
+    }
+  }
+
+  void assumeOrdered(Val* lhs, Val* rhs, bool strict, bool explicit_fact) {
+    auto& constraints = strict ? less_than_ : less_equal_;
+    constraints.emplace_back(
+        assoc_comm::flatten(lhs), assoc_comm::flatten(rhs));
+    if (explicit_fact) {
+      auto& explicit_constraints =
+          strict ? explicit_less_than_ : explicit_less_equal_;
+      explicit_constraints.push_back(constraints.back());
+    }
+    const auto is_product = [](Val* operand) {
+      const auto* binary = dynamic_cast<BinaryOp*>(operand->definition());
+      return binary != nullptr &&
+          binary->getBinaryOpType() == BinaryOpType::Mul;
+    };
+    if (!strict && (is_product(lhs) || is_product(rhs))) {
+      raw_less_equal_.emplace_back(lhs, rhs);
+    }
+  }
+
+  void assume(Val* a, bool explicit_fact) {
     auto def = a->definition();
     if (auto bop = dynamic_cast<BinaryOp*>(def)) {
       switch (bop->getBinaryOpType()) {
+        case BinaryOpType::Eq:
+          if (a->isABool()) {
+            assumeEquality(bop->lhs(), bop->rhs());
+          }
+          break;
         case BinaryOpType::LT:
-          less_than_.emplace_back(
-              assoc_comm::flatten(bop->lhs()), assoc_comm::flatten(bop->rhs()));
+          assumeOrdered(bop->lhs(), bop->rhs(), true, explicit_fact);
           break;
         case BinaryOpType::LE:
-          less_equal_.emplace_back(
-              assoc_comm::flatten(bop->lhs()), assoc_comm::flatten(bop->rhs()));
+          assumeOrdered(bop->lhs(), bop->rhs(), false, explicit_fact);
           break;
         case BinaryOpType::GT:
-          less_than_.emplace_back(
-              assoc_comm::flatten(bop->rhs()), assoc_comm::flatten(bop->lhs()));
+          assumeOrdered(bop->rhs(), bop->lhs(), true, explicit_fact);
           break;
         case BinaryOpType::GE:
-          less_equal_.emplace_back(
-              assoc_comm::flatten(bop->rhs()), assoc_comm::flatten(bop->lhs()));
+          assumeOrdered(bop->rhs(), bop->lhs(), false, explicit_fact);
           break;
         default:
           NVF_THROW("Unknown operator type ", bop->getBinaryOpType());
@@ -313,6 +499,15 @@ class Context {
   std::unordered_set<Val*> unrolled_loop_index_;
   std::vector<std::pair<Val*, Val*>> less_than_;
   std::vector<std::pair<Val*, Val*>> less_equal_;
+  std::vector<std::pair<Val*, Val*>> explicit_less_than_;
+  std::vector<std::pair<Val*, Val*>> explicit_less_equal_;
+  std::vector<std::pair<Val*, Val*>> raw_less_equal_;
+  DisjointSets<Val*> equalities_;
+  std::unordered_map<Val*, Val*> equality_normal_forms_;
+  std::unordered_map<const VectorOfUniqueEntries<Val*>*, Val*>
+      equality_literals_;
+  mutable std::unordered_map<Val*, const VectorOfUniqueEntries<Val*>*>
+      equality_lookup_;
 };
 
 namespace {
@@ -1220,7 +1415,7 @@ Val* factorize(Val* x);
 // might not be able to get the desired result. Returns nullptr if not
 // divisible. Note that this function does symbolic term cancellation, it does
 // not require y to be non-zero.
-Val* divideFactorized(Val* x, Val* y) {
+Val* divideFactorized(Val* x, Val* y, const Context* context = nullptr) {
   auto x_factors = getConstAndSymbolicFactors(x);
   auto y_factors = getConstAndSymbolicFactors(y);
 
@@ -1239,8 +1434,9 @@ Val* divideFactorized(Val* x, Val* y) {
   std::vector<Val*> quotient_symbolic_factors;
 
   for (auto yf : y_factors.second) {
-    auto it = std::ranges::find_if(
-        x_factors.second, [yf](Val* v) { return v->sameAs(yf); });
+    auto it = std::ranges::find_if(x_factors.second, [&](Val* v) {
+      return context == nullptr ? v->sameAs(yf) : context->areEqual(v, yf);
+    });
     if (it == x_factors.second.end()) {
       // not divisible
       return nullptr;
@@ -1508,12 +1704,12 @@ bool isNonNegativeHelper(Val* value, const Context& context) {
     }
   }
   for (const auto& [a, b] : context.getKnownLessThan()) {
-    if (a->isConst() && a->value() >= 0 && b->sameAs(value)) {
+    if (a->isConst() && a->value() >= 0 && context.areEqual(b, value)) {
       return true;
     }
   }
   for (const auto& [a, b] : context.getKnownLessEqual()) {
-    if (a->isConst() && a->value() >= 0 && b->sameAs(value)) {
+    if (a->isConst() && a->value() >= 0 && context.areEqual(b, value)) {
       return true;
     }
   }
@@ -1553,7 +1749,7 @@ bool isPositiveHelper(Val* value, const Context& context) {
     }
   }
   for (const auto& [a, b] : context.getKnownLessThan()) {
-    if (a->isZero() && b->sameAs(value)) {
+    if (a->isZero() && context.areEqual(b, value)) {
       return true;
     }
   }
@@ -1561,7 +1757,7 @@ bool isPositiveHelper(Val* value, const Context& context) {
 }
 
 bool isNonZero(Val* value, const Context& context) {
-  value = foldConstants(value);
+  value = context.equalConstant(foldConstants(value));
   if (value->value().hasValue() && (bool)(value->value() != 0)) {
     return true;
   }
@@ -1581,10 +1777,10 @@ bool isNonZero(Val* value, const Context& context) {
 
 // Tries to prove that x is a multiple of y, that is, there exist an integer `k`
 // such that x = k*y
-bool isMultipleOf(Val* x, Val* y) {
+bool isMultipleOf(Val* x, Val* y, const Context& context) {
   auto lhs = sym_algebra::factorize(x);
   auto rhs = sym_algebra::factorize(y);
-  return sym_algebra::divideFactorized(lhs, rhs) != nullptr;
+  return sym_algebra::divideFactorized(lhs, rhs, &context) != nullptr;
 }
 
 bool hasCompatibleSign(Val* x, Val* y, const Context& context) {
@@ -1620,14 +1816,17 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
     // incrementing, allowing infinite recursion.
     depth++;
   }
-  x = foldConstants(x);
-  y = foldConstants(y);
+  x = context.equalConstant(foldConstants(x));
+  y = context.equalConstant(foldConstants(y));
   if (x->value().hasValue() && y->value().hasValue()) {
     bool result = x->value() < y->value();
     CACHE_AND_RETURN_LT(result);
   }
   x = maybeUnwrapMagicZero(x);
   y = maybeUnwrapMagicZero(y);
+  if (context.areEqual(x, y)) {
+    CACHE_AND_RETURN_LT(false);
+  }
   if (x->isZero() && isPositiveHelper(y, context)) {
     CACHE_AND_RETURN_LT(true);
   }
@@ -1635,8 +1834,8 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
   if (auto bop = dynamic_cast<BinaryOp*>(x->definition());
       bop != nullptr && bop->getBinaryOpType() == BinaryOpType::Mod) {
     auto denominator = bop->rhs();
-    if (denominator->sameAs(y) && isValidDenominator(denominator, context) &&
-        isNonNegative(y, context)) {
+    if (context.areEqual(denominator, y) &&
+        isValidDenominator(denominator, context) && isNonNegative(y, context)) {
       CACHE_AND_RETURN_LT(true);
     }
   }
@@ -1671,18 +1870,29 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
 
 #undef CACHE_AND_RETURN_LT
 
-#define CACHE_AND_RETURN_LE(value)                                \
-  context.less_equal_cache_.emplace(std::make_pair(x, y), value); \
+#define CACHE_AND_RETURN_LE(value)                                  \
+  if (has_equalities) {                                             \
+    context.less_equal_cache_.at(cache_key) = value;                \
+  } else {                                                          \
+    context.less_equal_cache_.emplace(std::make_pair(x, y), value); \
+  }                                                                 \
   return value
 
 bool lessEqual(Val* x, Val* y, const Context& context) {
-  auto cache_it = context.less_equal_cache_.find({x, y});
-  if (cache_it != context.less_equal_cache_.end()) {
-    return cache_it->second;
+  const auto cache_key = std::make_pair(x, y);
+  const auto cached = context.less_equal_cache_.find(cache_key);
+  if (cached != context.less_equal_cache_.end()) {
+    return cached->second;
+  }
+  const bool has_equalities = context.hasScalarEqualities();
+  if (has_equalities) {
+    // An equality can make two endpoints of a weak-order chain identical.
+    // A recursive query through that cycle does not establish the bound.
+    context.less_equal_cache_.emplace(cache_key, false);
   }
 
-  x = foldConstants(x);
-  y = foldConstants(y);
+  x = context.equalConstant(foldConstants(x));
+  y = context.equalConstant(foldConstants(y));
   if (x->value().hasValue() && y->value().hasValue()) {
     bool result = x->value() <= y->value();
     CACHE_AND_RETURN_LE(result);
@@ -1690,7 +1900,7 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
   x = maybeUnwrapMagicZero(x);
   y = maybeUnwrapMagicZero(y);
   // x == y -> x <= y
-  if (x->sameAs(y)) {
+  if (context.areEqual(x, y)) {
     CACHE_AND_RETURN_LE(true);
   }
   if (x->isZero() && isNonNegativeHelper(y, context)) {
@@ -1698,24 +1908,24 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
   }
   for (const auto& [a, b] : context.getKnownLessThan()) {
     // x < y  -->  x <= y
-    if (a->sameAs(x) && b->sameAs(y)) {
+    if (context.areEqual(a, x) && context.areEqual(b, y)) {
       CACHE_AND_RETURN_LE(true);
     }
   }
   for (const auto& [a, b] : context.getKnownLessEqual()) {
-    if (a->sameAs(x) && b->sameAs(y)) {
+    if (context.areEqual(a, x) && context.areEqual(b, y)) {
       CACHE_AND_RETURN_LE(true);
     }
   }
   for (const auto& [a, b] : context.getKnownLessThan()) {
     // x < b & b <= y  -->  x <= y
-    if (a->sameAs(x) && lessEqual(b, y, context)) {
+    if (context.areEqual(a, x) && lessEqual(b, y, context)) {
       CACHE_AND_RETURN_LE(true);
     }
   }
   for (const auto& [a, b] : context.getKnownLessEqual()) {
     // x <= b & b <= y  -->  x <= y
-    if (a->sameAs(x) && lessEqual(b, y, context)) {
+    if (context.areEqual(a, x) && lessEqual(b, y, context)) {
       CACHE_AND_RETURN_LE(true);
     }
   }
@@ -1731,7 +1941,7 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
     remaining_inputs.reserve(fop->inputs().size());
     bool found = false;
     for (auto inp : fop->inputs()) {
-      if (!found && x->sameAs(inp)) {
+      if (!found && context.areEqual(x, inp)) {
         found = true;
         continue;
       }
@@ -1755,7 +1965,7 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
     remaining_inputs.reserve(fop->inputs().size());
     bool found = false;
     for (auto inp : fop->inputs()) {
-      if (!found && y->sameAs(inp)) {
+      if (!found && context.areEqual(y, inp)) {
         found = true;
         continue;
       }
@@ -1828,8 +2038,6 @@ bool isProductInRange(
   return greaterEqual(lhs, IrBuilder::create<Val>(lower), context) &&
       lessEqual(lhs, IrBuilder::create<Val>(upper), context);
 }
-
-bool emitsSignedInteger(Val* value, DataType expected);
 
 struct InputTensorExtent {
   TensorView* tensor;
@@ -1922,9 +2130,10 @@ struct ConstantBound {
 std::optional<ConstantBound> constantBound(
     Val* value,
     bool upper,
-    const Context& context) {
-  if (value->isConst()) {
-    return ConstantBound{value->value().as<int64_t>()};
+    const Context& context,
+    bool use_equivalent_bounds = true) {
+  if (auto* literal = context.equalConstant(value); literal->isConst()) {
+    return ConstantBound{literal->value().as<int64_t>()};
   }
   std::optional<ConstantBound> result;
   if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
@@ -1953,7 +2162,8 @@ std::optional<ConstantBound> constantBound(
     // In the opposite direction every operand needs a bound.
     const bool needs_all_bounds = is_min != upper;
     for (auto* input : extremum->inputs()) {
-      const auto bound = constantBound(input, upper, context);
+      const auto bound =
+          constantBound(input, upper, context, use_equivalent_bounds);
       if (!bound) {
         if (needs_all_bounds) {
           result.reset();
@@ -1983,7 +2193,7 @@ std::optional<ConstantBound> constantBound(
              value->dtype() == DataType::Int &&
              unary->in()->isIntegralScalar() &&
              !isUnsignedIntegralType(unary->in()->dtype())) {
-    result = constantBound(unary->in(), upper, context);
+    result = constantBound(unary->in(), upper, context, use_equivalent_bounds);
   } else if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
              binary != nullptr && binary->rhs()->isConst() &&
              binary->rhs()->isIntegralScalar() &&
@@ -1995,7 +2205,8 @@ std::optional<ConstantBound> constantBound(
         (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv) &&
         // A mixed-width result can narrow when scalar hoisting stores it.
         (dtype != DataType::Int32 || emitsSignedInteger(value, dtype))) {
-      result = constantBound(binary->lhs(), upper, context);
+      result =
+          constantBound(binary->lhs(), upper, context, use_equivalent_bounds);
       if (upper && op == BinaryOpType::CeilDiv &&
           context.lowered() != nullptr &&
           value->container() == context.lowered()->kernel() &&
@@ -2024,20 +2235,18 @@ std::optional<ConstantBound> constantBound(
       }
     }
   }
-  // Shape axioms are recorded before lowering and may follow an extent
-  // when it is replaced with packed metadata. They do not constrain the
-  // sign or bounds of the value after narrowing.
-  if (value->container()->isA<kir::Kernel>() &&
+  // Inherited shape axioms may refer to a logical extent before narrowing.
+  // Only the caller's scoped numeric facts constrain packed metadata.
+  const bool packed = value->container()->isA<kir::Kernel>() &&
       value->kernel()->indexType() == DataType::Int32 &&
-      hasNarrowTensorMetadata(value)) {
-    return result;
-  }
+      hasNarrowTensorMetadata(value);
   const auto update = [&](const auto& comparisons, bool strict) {
     for (const auto& [a, b] : comparisons) {
       auto* subject = upper ? a : b;
       Val* bound = upper ? b : a;
       if (!bound->isConst() || !bound->isIntegralScalar() ||
-          isUnsignedIntegralType(bound->dtype()) || !subject->sameAs(value)) {
+          isUnsignedIntegralType(bound->dtype()) ||
+          !context.areEqual(subject, value)) {
         continue;
       }
       auto limit = bound->value().as<int64_t>();
@@ -2055,8 +2264,32 @@ std::optional<ConstantBound> constantBound(
       }
     }
   };
-  update(context.getKnownLessEqual(), false);
-  update(context.getKnownLessThan(), true);
+  update(
+      packed ? context.getExplicitLessEqual() : context.getKnownLessEqual(),
+      false);
+  update(
+      packed ? context.getExplicitLessThan() : context.getKnownLessThan(),
+      true);
+  if (use_equivalent_bounds) {
+    if (const auto* equivalents = context.equivalentValues(value)) {
+      for (auto* equivalent : *equivalents) {
+        if (equivalent == value) {
+          continue;
+        }
+        // An equality can relate a value to an expression using that same
+        // value. Do not follow equivalence links again in the expression.
+        const auto bound = constantBound(
+            context.equalityProofOperand(equivalent), upper, context, false);
+        if (bound &&
+            (!result ||
+             (upper ? bound->value < result->value
+                    : bound->value > result->value) ||
+             (bound->value == result->value && !bound->uses_input_shape))) {
+          result = bound;
+        }
+      }
+    }
+  }
   return result;
 }
 
@@ -2915,7 +3148,7 @@ Val* eliminateTrivialPredicate(Val* value, const Context& context) {
   auto lhs = bop->lhs();
   auto rhs = bop->rhs();
   if (op == BinaryOpType::Eq) {
-    if (lhs->sameAs(rhs)) {
+    if (context.areEqual(lhs, rhs)) {
       return value->fusion()->trueVal();
     } else if (
         (lhs->isZero() && prove::isNonZero(rhs, context)) ||
@@ -2926,7 +3159,7 @@ Val* eliminateTrivialPredicate(Val* value, const Context& context) {
     if ((lhs->isZero() && prove::isNonZero(rhs, context)) ||
         (rhs->isZero() && prove::isNonZero(lhs, context))) {
       return value->fusion()->trueVal();
-    } else if (lhs->sameAs(rhs)) {
+    } else if (context.areEqual(lhs, rhs)) {
       return value->fusion()->falseVal();
     }
   } else if (op == BinaryOpType::GE) {
@@ -2970,7 +3203,8 @@ void appendPredicateFactors(Val* operand, std::vector<Val*>& factors) {
 Val* matchingRemainderProduct(
     Val* numerator,
     Val* threshold,
-    Val* denominator) {
+    Val* denominator,
+    const Context& context) {
   auto* remainder = toDivModOp(numerator->definition());
   if (remainder == nullptr ||
       remainder->getBinaryOpType() != BinaryOpType::Mod ||
@@ -2995,7 +3229,7 @@ Val* matchingRemainderProduct(
   return std::ranges::is_permutation(
              factors,
              flattened->inputs(),
-             [](Val* a, Val* b) { return a->sameAs(b); })
+             [&](Val* a, Val* b) { return context.areEqual(a, b); })
       ? product
       : nullptr;
 }
@@ -3100,7 +3334,8 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   }
   if ((packed_numerator || packed_denominator) && dtype == DataType::Int32 &&
       !context.preserveError() && isValidDenominator(denominator, context) &&
-      matchingRemainderProduct(numerator, rhs, denominator) != nullptr) {
+      matchingRemainderProduct(numerator, rhs, denominator, context) !=
+          nullptr) {
     // When E = D*d, a defined (x % E) / d has magnitude strictly below
     // |D|. The comparison is true exactly when the packed D is positive.
     return isPackedInt32Nonnegative(rhs);
@@ -3176,7 +3411,7 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
     if (proven_nonnegative(
             rhs, packed_index && prove::hasNarrowTensorMetadata(rhs))) {
       // The original remainder already evaluates this exact product.
-      new_rhs = matchingRemainderProduct(numerator, rhs, denominator);
+      new_rhs = matchingRemainderProduct(numerator, rhs, denominator, context);
     }
     if (new_rhs == nullptr) {
       new_rhs = boundedPredicateProduct(rhs, denominator, dtype, context);
@@ -3203,13 +3438,13 @@ Val* simplifyDivisibleDivMod(Val* value, const Context& context) {
     return value;
   }
   if (bop->getBinaryOpType() == BinaryOpType::Mod) {
-    if (prove::isMultipleOf(bop->lhs(), bop->rhs())) {
+    if (prove::isMultipleOf(bop->lhs(), bop->rhs(), context)) {
       return IrBuilder::create<Val>(0L, value->getDataType());
     }
   } else if (bop->getBinaryOpType() == BinaryOpType::Div) {
     auto lhs = sym_algebra::factorize(bop->lhs());
     auto rhs = sym_algebra::factorize(bop->rhs());
-    auto quotient = sym_algebra::divideFactorized(lhs, rhs);
+    auto quotient = sym_algebra::divideFactorized(lhs, rhs, &context);
     if (quotient != nullptr) {
       return quotient;
     }
@@ -3305,7 +3540,7 @@ Val* distributeDivisibleDivMod(Val* value, const Context& context) {
   }
   for (auto i : arange(fop->inputs().size())) {
     Val* divisible_term = fop->input(i);
-    if (!prove::isMultipleOf(divisible_term, rhs)) {
+    if (!prove::isMultipleOf(divisible_term, rhs, context)) {
       continue;
     }
     std::vector<Val*> other_terms;
