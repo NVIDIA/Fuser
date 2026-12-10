@@ -402,6 +402,7 @@ void appendLaunchAssumptions(
   }
   constexpr auto max = std::numeric_limits<int64_t>::max();
   auto* product = extent;
+  // The x-axis launch limit also bounds the smaller y and z grids.
   int64_t limit = LaunchParams::kMaxGridDimX;
   int64_t largest_tile = 0;
   while (auto* tile = getBinary(product, BinaryOpType::CeilDiv)) {
@@ -461,12 +462,16 @@ std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
       isOptionEnabled(EnableOption::HostIrJit)) {
     return {};
   }
-  auto* extent = lower.info().parallelDimensionMap().getRaw(ParallelType::BIDx);
-  if (extent == nullptr || !hasDivisionComparison(original, simplified)) {
+  if (!hasDivisionComparison(original, simplified)) {
     return {};
   }
+  const auto& dimensions = lower.info().parallelDimensionMap();
   std::vector<LaunchRangeAssumptions> assumptions;
-  appendLaunchAssumptions(extent, assumptions);
+  for (auto axis : {ParallelType::BIDx, ParallelType::BIDy, ParallelType::BIDz}) {
+    if (auto* extent = dimensions.getRaw(axis)) {
+      appendLaunchAssumptions(extent, assumptions);
+    }
+  }
   return assumptions;
 }
 
