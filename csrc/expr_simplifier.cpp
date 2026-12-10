@@ -23,6 +23,7 @@
 
 #include <c10/util/safe_numerics.h>
 
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -1819,13 +1820,12 @@ struct InputTensorExtent {
 // Recognize only the logical sizes supplied by the executor for an input
 // tensor. Allocation sizes, sharding, and packed element types can describe a
 // different shape from the one whose element count ATen checked.
-std::optional<InputTensorExtent> inputTensorExtent(Val* value) {
-  // Index32 metadata can narrow a large zero-stride dimension. The
-  // range of a product would still be bounded, but the predicate also
-  // needs its original divisor's sign to be preserved.
+std::optional<InputTensorExtent> inputTensorExtent(
+    Val* value,
+    PrimDataType index_type = PrimDataType::Int) {
   if (value->dtype() != DataType::Index ||
       !value->container()->isA<kir::Kernel>() ||
-      value->kernel()->indexType() != DataType::Int ||
+      value->kernel()->indexType() != index_type ||
       isOptionEnabled(EnableOption::HostIrJit)) {
     return std::nullopt;
   }
@@ -2499,6 +2499,39 @@ bool isProductBoundedByInputShapeVolume(
   return true;
 }
 
+// Products of three distinct Index32 input axes fit int64_t. Each packed
+// axis has absolute value at most its raw extent, as do its defined divisions
+// and ceiling divisions by positive constants. The checked raw volume bounds
+// the full product. Even for empty inputs every pair of signed 32-bit
+// magnitudes fits int64_t before multiplication by the zero factor.
+bool isProductOfNarrowInputAxes(std::span<Val* const> factors) {
+  constexpr size_t rank = 3;
+  if (!kHasCheckedTensorNumel || factors.size() != rank) {
+    return false;
+  }
+  TensorView* tensor = nullptr;
+  std::array<bool, rank> used{};
+  for (auto* factor : factors) {
+    if (!emitsSignedInteger(factor, DataType::Int32) &&
+        !emitsSignedInteger(factor, DataType::Int)) {
+      return false;
+    }
+    while (auto* operand = volumeFactorOperand(factor)) {
+      factor = operand;
+    }
+    const auto extent = inputTensorExtent(factor, PrimDataType::Int32);
+    if (!extent || (tensor != nullptr && extent->tensor != tensor) ||
+        TensorDomain::noReductions(extent->tensor->getLogicalDomain()).size() !=
+            rank ||
+        used.at(extent->axis)) {
+      return false;
+    }
+    tensor = extent->tensor;
+    used.at(extent->axis) = true;
+  }
+  return true;
+}
+
 bool isProductBoundedByOutputShapeVolume(
     std::span<Val* const> factors,
     const Context& context) {
@@ -2985,6 +3018,58 @@ Val* boundedPredicateProduct(
   return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
 }
 
+// Index32 input metadata can be negative after packing a large zero-stride
+// axis. Compare using the actual signs, including the cases where truncation
+// rounds up, without changing the kernel's accepted input shapes.
+Val* narrowInputShapePredicate(
+    Val* numerator,
+    Val* threshold,
+    Val* denominator,
+    const Context& context) {
+  auto* threshold_product = toFlattenedMul(threshold->definition());
+  if (context.preserveError() || threshold_product == nullptr ||
+      threshold_product->inputs().size() != 2 ||
+      !prove::emitsSignedInteger(threshold, DataType::Int) ||
+      !prove::emitsSignedInteger(denominator, DataType::Int32)) {
+    return nullptr;
+  }
+  const auto* named = dynamic_cast<NamedScalar*>(numerator);
+  // Codegen casts CUDA parallel index names to the kernel's signed index type.
+  const bool is_parallel_index = named != nullptr &&
+      named->definition() == nullptr && named->getParallelIndex().has_value();
+  if (!is_parallel_index &&
+      !prove::emitsSignedInteger(numerator, DataType::Int32)) {
+    return nullptr;
+  }
+  const std::array factors{
+      threshold_product->inputs()[0],
+      threshold_product->inputs()[1],
+      denominator};
+  if (!prove::isProductOfNarrowInputAxes(factors)) {
+    return nullptr;
+  }
+  auto* i = IrBuilder::maybeCastExpr(DataType::Int, numerator);
+  auto* d = IrBuilder::maybeCastExpr(DataType::Int, denominator);
+  auto* product =
+      maybeFlattenedOpOf(BinaryOpType::Mul, {factors[0], factors[1], d});
+  auto* zero = IrBuilder::create<Val>(0L);
+  auto* sum = IrBuilder::addExpr(i, d);
+  auto* positive_divisor = IrBuilder::gtExpr(d, zero);
+  auto* nonnegative_numerator = IrBuilder::geExpr(i, zero);
+  // For opposite signs, shifting i by d accounts for truncation toward zero.
+  auto* when_nonnegative = IrBuilder::whereExpr(
+      positive_divisor,
+      IrBuilder::ltExpr(i, product),
+      IrBuilder::geExpr(sum, product));
+  auto* when_negative = IrBuilder::whereExpr(
+      positive_divisor,
+      IrBuilder::leExpr(sum, product),
+      IrBuilder::gtExpr(i, product));
+  numerator->container()->manage(kRequiresExecutorShapeValidation, true);
+  return IrBuilder::whereExpr(
+      nonnegative_numerator, when_nonnegative, when_negative);
+}
+
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
 // i / d < D into i < d * D
 Val* convertDivToMulInPredicate(Val* value, const Context& context) {
@@ -3017,6 +3102,10 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   if (isValidDenominator(denominator, context) &&
       prove::isNonNegative(numerator, context) &&
       prove::isNonNegative(denominator, context)) {
+    if (auto* predicate =
+            narrowInputShapePredicate(numerator, rhs, denominator, context)) {
+      return predicate;
+    }
     auto* multiplier = denominator;
     auto* threshold = rhs;
     Val* new_rhs = nullptr;

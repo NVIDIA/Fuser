@@ -1421,6 +1421,69 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsStaticInputExtent) {
   }
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesNarrowInputShapeVolume) {
+  EnableOptionsGuard enable_options;
+  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+  auto* fusion = FusionGuard::getCurFusion();
+  fusion->addInput(makeSymbolicTensor(3));
+  kir::Kernel kernel(fusion, DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* sizes = IrBuilder::getAttrExpr(
+      IrBuilder::metadataExpr(kernel.inputs().front()->as<TensorView>()),
+      "logical_size");
+  auto* batch = IrBuilder::getItemExpr(sizes, PolymorphicValue(0L));
+  auto* rows = IrBuilder::getItemExpr(sizes, PolymorphicValue(1L));
+  auto* columns = IrBuilder::getItemExpr(sizes, PolymorphicValue(2L));
+  auto* tile = IrBuilder::create<Val>(32L, DataType::Index);
+  auto* i = IrBuilder::create<Val>(DataType::Index);
+  auto* threshold = IrBuilder::mulExpr(
+      IrBuilder::maybeCastExpr(DataType::Int, batch),
+      IrBuilder::maybeCastExpr(
+          DataType::Int, IrBuilder::ceilDivExpr(rows, tile)));
+  auto* divisor = IrBuilder::ceilDivExpr(columns, tile);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(i, divisor), threshold);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(i, kernel.zeroVal())};
+  auto* simplified = simplifyExpr(predicate, {}, assumptions);
+  auto* select = dynamic_cast<TernaryOp*>(simplified->definition());
+  ASSERT_NE(select, nullptr);
+  EXPECT_EQ(select->getTernaryOpType(), TernaryOpType::Where);
+  EXPECT_TRUE(kernel.hasManaged(kRequiresExecutorShapeValidation));
+  EXPECT_TRUE(
+      simplifyExpr(predicate, {}, assumptions, true)->sameAs(predicate));
+
+  auto* repeated_axis = IrBuilder::ltExpr(
+      IrBuilder::divExpr(i, IrBuilder::ceilDivExpr(rows, tile)), threshold);
+  EXPECT_TRUE(
+      simplifyExpr(repeated_axis, {}, assumptions)->sameAs(repeated_axis));
+
+  const auto compare = [&](int64_t index,
+                           int64_t raw_batch,
+                           int64_t raw_rows,
+                           int64_t raw_columns) {
+    ExpressionEvaluator evaluator;
+    evaluator.bind(i, index);
+    evaluator.bind(batch, (int64_t)(int32_t)raw_batch);
+    evaluator.bind(rows, (int64_t)(int32_t)raw_rows);
+    evaluator.bind(columns, (int64_t)(int32_t)raw_columns);
+    EXPECT_EQ(
+        evaluator.evaluate(predicate).as<bool>(),
+        evaluator.evaluate(simplified).as<bool>())
+        << index << ", " << raw_batch << ", " << raw_rows << ", "
+        << raw_columns;
+  };
+
+  constexpr int64_t max_size = std::numeric_limits<int32_t>::max() - 32;
+  constexpr int64_t wrap = int64_t{1} << 32;
+  for (auto index : {-21L, -18L, -7L, -3L, 0L, 2L, max_size}) {
+    compare(index, 3, max_size, 33);
+    compare(index, 3, 64, wrap - 64);
+    compare(index, wrap - 3, 33, 96);
+    compare(index, 0, max_size, max_size);
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(makeSymbolicTensor(4));
