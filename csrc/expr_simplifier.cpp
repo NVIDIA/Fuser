@@ -3046,6 +3046,13 @@ Val* boundedPredicateProduct(
   return prove::checkedGridProduct(factors, context);
 }
 
+// Set all but the sign bit to test the packed value in signed Int32.
+Val* isPackedInt32Nonnegative(Val* value) {
+  auto* low_bits = IrBuilder::create<Val>(
+      int64_t{std::numeric_limits<int32_t>::max()}, DataType::Int32);
+  return IrBuilder::eqExpr(IrBuilder::bitwiseOrExpr(value, low_bits), low_bits);
+}
+
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
 // i / d < D into i < d * D
 Val* convertDivToMulInPredicate(Val* value, const Context& context) {
@@ -3075,8 +3082,9 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
       !is_signed_integer(rhs)) {
     return value;
   }
-  const auto dtype = prove::resolveIndexDtype(
-      promoteType(rhs->dtype(), denominator->dtype()), value->container());
+  const auto product_dtype = promoteType(rhs->dtype(), denominator->dtype());
+  const auto dtype =
+      prove::resolveIndexDtype(product_dtype, value->container());
   const bool in_kernel = value->container()->isA<kir::Kernel>();
   const bool packed_index =
       in_kernel && value->kernel()->indexType() == DataType::Int32;
@@ -3095,10 +3103,7 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
       matchingRemainderProduct(numerator, rhs, denominator) != nullptr) {
     // When E = D*d, a defined (x % E) / d has magnitude strictly below
     // |D|. The comparison is true exactly when the packed D is positive.
-    // Set all but the sign bit, keeping the computation in signed Int32.
-    auto* low_bits = IrBuilder::create<Val>(
-        int64_t{std::numeric_limits<int32_t>::max()}, DataType::Int32);
-    return IrBuilder::eqExpr(IrBuilder::bitwiseOrExpr(rhs, low_bits), low_bits);
+    return isPackedInt32Nonnegative(rhs);
   }
   const auto proven_nonnegative = [&](Val* operand, bool packed) {
     // Logical shape axioms do not describe the actual packed sign.
@@ -3116,17 +3121,56 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   } else if (!isValidDenominator(denominator, context)) {
     return value;
   }
-  if (!proven_nonnegative(numerator, packed_numerator) ||
-      !proven_nonnegative(denominator, packed_denominator)) {
-    return value;
-  }
   const auto* products = checkedLaunchProducts(rhs->container());
+  const bool grouped = isFlattenedMul(rhs) || isFlattenedMul(denominator) ||
+      hasCheckedLaunchGrouping(rhs, products) ||
+      hasCheckedLaunchGrouping(denominator, products) || isFlattenedAdd(rhs) ||
+      isFlattenedAdd(denominator);
+  const bool nonnegative_denominator =
+      proven_nonnegative(denominator, packed_denominator);
+  if (!proven_nonnegative(numerator, packed_numerator) ||
+      !nonnegative_denominator) {
+    const auto is_unflattened_group = [](Val* operand) {
+      const auto* binary = dynamic_cast<BinaryOp*>(operand->definition());
+      return binary != nullptr &&
+          (binary->getBinaryOpType() == BinaryOpType::Add ||
+           binary->getBinaryOpType() == BinaryOpType::Mul);
+    };
+    if (!in_kernel || dtype != DataType::Int32 || grouped ||
+        is_unflattened_group(rhs) || is_unflattened_group(denominator)) {
+      return value;
+    }
+    if (nonnegative_denominator) {
+      if (packed_numerator || packed_denominator ||
+          (packed_index && prove::hasNarrowTensorMetadata(rhs))) {
+        return value;
+      }
+    } else if (
+        !packed_denominator || context.preserveError() ||
+        numerator->dtype() != product_dtype) {
+      return value;
+    }
+    const auto threshold_lower = prove::constantBound(rhs, false, context);
+    if (!threshold_lower || threshold_lower->value <= 0 ||
+        !prove::isPredicateProductInRange(rhs, denominator, dtype, context)) {
+      return value;
+    }
+    // For integer D > 0, trunc(i / d) < D iff the real quotient is < D.
+    // The sign of d determines the direction of the comparison.
+    auto* product = IrBuilder::mulExpr(rhs, denominator);
+    if (nonnegative_denominator) {
+      return IrBuilder::ltExpr(numerator, product);
+    }
+    // Choose the operands before comparing. A comparison in either arm
+    // could otherwise be folded using axioms about the unpacked extents.
+    auto* nonnegative = isPackedInt32Nonnegative(denominator);
+    return IrBuilder::ltExpr(
+        IrBuilder::whereExpr(nonnegative, numerator, product),
+        IrBuilder::whereExpr(nonnegative, product, numerator));
+  }
   Val* new_rhs = nullptr;
   if (!rhs->isOne() && !denominator->isOne() &&
-      (isFlattenedMul(rhs) || isFlattenedMul(denominator) ||
-       hasCheckedLaunchGrouping(rhs, products) ||
-       hasCheckedLaunchGrouping(denominator, products) || isFlattenedAdd(rhs) ||
-       isFlattenedAdd(denominator) ||
+      (grouped ||
        !prove::isPredicateProductInRange(rhs, denominator, dtype, context))) {
     if (proven_nonnegative(
             rhs, packed_index && prove::hasNarrowTensorMetadata(rhs))) {

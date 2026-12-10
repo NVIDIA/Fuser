@@ -1320,6 +1320,67 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesCudaCeilDivBound) {
                   ->sameAs(simplifyExpr(expected, {}, assumptions)));
 }
 
+TEST_F(
+    ExprSimplifierTest,
+    PredicateDivToMulWithPositiveThresholdAndPackedDivisor) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* packed = "T0.logical_size[1]"_;
+  auto* four = IrBuilder::create<Val>(4L, DataType::Index);
+  auto* three = IrBuilder::create<Val>(3L, DataType::Index);
+  auto* divisor = IrBuilder::ceilDivExpr(packed, four);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), three);
+  kernel.assumePositive(packed);
+
+  auto* simplified = simplifyExpr(predicate);
+  const auto expression = simplified->toInlineString();
+  EXPECT_EQ(expression.find(" / "), std::string::npos);
+  EXPECT_EQ(expression.find("__to_int64"), std::string::npos);
+  EXPECT_TRUE(simplifyExpr(predicate, {}, {}, /*preserve_error=*/true)
+                  ->sameAs(predicate));
+
+  auto* literal_predicate = IrBuilder::ltExpr(
+      IrBuilder::divExpr(IrBuilder::create<Val>(1L, DataType::Index), divisor),
+      three);
+  auto* literal_simplified = simplifyExpr(literal_predicate);
+
+  constexpr int64_t min = std::numeric_limits<int32_t>::min();
+  constexpr int64_t max = std::numeric_limits<int32_t>::max();
+  for (int64_t size : {min, -12L, 9L, max - 4}) {
+    const auto product = 3 * ((size + 3) / 4);
+    ExpressionEvaluator literal_evaluator;
+    literal_evaluator.bind(packed, size);
+    EXPECT_EQ(
+        literal_evaluator.evaluate(literal_predicate).as<bool>(),
+        literal_evaluator.evaluate(literal_simplified).as<bool>())
+        << size;
+    for (int64_t index : {min, product - 1, product, product + 1, max}) {
+      ExpressionEvaluator evaluator;
+      evaluator.bind(numerator, index);
+      evaluator.bind(packed, size);
+      EXPECT_EQ(
+          evaluator.evaluate(predicate).as<bool>(),
+          evaluator.evaluate(simplified).as<bool>())
+          << index << ", " << size;
+    }
+  }
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulWithPositiveConstantThreshold) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* divisor = IrBuilder::create<Val>(96L, DataType::Index);
+  auto* threshold = IrBuilder::create<Val>(32L, DataType::Index);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
+  auto* expected = IrBuilder::ltExpr(
+      numerator, IrBuilder::create<Val>(3072L, DataType::Index));
+  EXPECT_TRUE(simplifyExpr(predicate)->sameAs(expected));
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenPackedDivisor) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(makeSymbolicTensor(1));
