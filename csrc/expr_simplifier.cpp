@@ -1996,6 +1996,21 @@ std::optional<ConstantBound> constantBound(
         // A mixed-width result can narrow when scalar hoisting stores it.
         (dtype != DataType::Int32 || emitsSignedInteger(value, dtype))) {
       result = constantBound(binary->lhs(), upper, context);
+      if (upper && op == BinaryOpType::CeilDiv &&
+          context.lowered() != nullptr &&
+          value->container() == context.lowered()->kernel() &&
+          (dtype == DataType::Int32 || dtype == DataType::Int) &&
+          emitsSignedInteger(value, dtype)) {
+        // CUDA evaluates (a + d - 1) / d in this signed width. Every defined
+        // evaluation has a <= max - d, even without an input bound.
+        const int64_t max = dtype == DataType::Int32
+            ? std::numeric_limits<int32_t>::max()
+            : std::numeric_limits<int64_t>::max();
+        const auto limit = max - divisor;
+        if (!result || limit <= result->value) {
+          result = ConstantBound{limit};
+        }
+      }
       if (result) {
         // Division by a positive constant is monotone. For CeilDiv, bound
         // the signed implementation (x + d - 1) / d without overflowing
@@ -3086,12 +3101,12 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
     return IrBuilder::eqExpr(IrBuilder::bitwiseOrExpr(rhs, low_bits), low_bits);
   }
   const auto proven_nonnegative = [&](Val* operand, bool packed) {
-    if (packed) {
-      // Logical shape axioms do not describe the actual packed sign.
-      const auto lower = prove::constantBound(operand, false, context);
-      return lower && lower->value >= 0;
+    // Logical shape axioms do not describe the actual packed sign.
+    if (!packed && prove::isNonNegative(operand, context)) {
+      return true;
     }
-    return prove::isNonNegative(operand, context);
+    const auto lower = prove::constantBound(operand, false, context);
+    return lower && lower->value >= 0;
   };
   if (packed_denominator && context.preserveError()) {
     const auto lower = prove::constantBound(denominator, false, context);

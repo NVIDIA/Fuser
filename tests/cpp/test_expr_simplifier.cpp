@@ -1294,6 +1294,32 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsClampedPackedDivisor) {
                   ->sameAs(simplifyExpr(expected, {}, assumptions)));
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesCudaCeilDivBound) {
+  Fusion fusion;
+  FusionGuard fusion_guard(&fusion);
+  auto* input = makeContigTensor(1);
+  fusion.addInput(input);
+  fusion.addOutput(set(input));
+
+  GpuLower lowered(&fusion, {.index_type = PrimDataType::Int32});
+  auto* kernel = lowered.kernel();
+  FusionGuard kernel_guard(kernel);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* extent = IrBuilder::create<Val>(DataType::Index);
+  auto* one = IrBuilder::create<Val>(1L, DataType::Index);
+  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
+  auto* divisor = IrBuilder::maxExpr(IrBuilder::ceilDivExpr(extent, two), one);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), two);
+  auto* expected =
+      IrBuilder::ltExpr(numerator, IrBuilder::mulExpr(two, divisor));
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(numerator, kernel->zeroVal())};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions, false, &lowered)
+                  ->sameAs(simplifyExpr(expected, {}, assumptions)));
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenPackedDivisor) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(makeSymbolicTensor(1));
