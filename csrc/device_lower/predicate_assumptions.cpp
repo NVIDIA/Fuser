@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 // clang-format on
+#include <ATen/cuda/CUDAContext.h>
 #include <device_lower/launch_range_assumptions.h>
 #include <device_lower/lower2device.h>
 #include <device_lower/output_shape_assumptions.h>
@@ -364,17 +365,26 @@ void collectGroupedProducts(Val* product, std::vector<Val*>& products) {
   collectGroupedProducts(mul->rhs(), products);
 }
 
-std::optional<int64_t> getLaunchProductLimit(Val* tile) {
-  if (!isSignedScalar(tile) || !tile->isConst()) {
+// A legal launch uses positive thread dimensions bounded by the device's
+// thread count limit. They may be unbound during preflight.
+std::optional<int64_t> launchTileUpperBound(Val* tile) {
+  if (!isSignedScalar(tile)) {
     return std::nullopt;
   }
-  const auto divisor = tile->value().as<int64_t>();
-  constexpr auto max_grid = LaunchParams::kMaxGridDimX;
-  if (divisor <= 0 ||
-      divisor > (std::numeric_limits<int64_t>::max() - divisor) / max_grid) {
+  if (tile->isConst()) {
+    const auto divisor = tile->value().as<int64_t>();
+    return divisor > 0 ? std::optional<int64_t>(divisor) : std::nullopt;
+  }
+  auto* named = dynamic_cast<NamedScalar*>(tile);
+  if (named == nullptr) {
     return std::nullopt;
   }
-  return max_grid * divisor;
+  const auto dimension = named->getParallelDim();
+  if (dimension == ParallelType::TIDx || dimension == ParallelType::TIDy ||
+      dimension == ParallelType::TIDz) {
+    return at::cuda::getCurrentDeviceProperties()->maxThreadsPerMultiProcessor;
+  }
+  return std::nullopt;
 }
 
 void appendLaunchAssumptions(
@@ -390,23 +400,33 @@ void appendLaunchAssumptions(
     appendLaunchAssumptions(maximum->rhs(), assumptions);
     return;
   }
-  auto* tile = getBinary(extent, BinaryOpType::CeilDiv);
-  auto* product = tile == nullptr ? extent : tile->lhs();
-  const auto limit = tile == nullptr
-      ? std::optional<int64_t>(LaunchParams::kMaxGridDimX)
-      : getLaunchProductLimit(tile->rhs());
+  constexpr auto max = std::numeric_limits<int64_t>::max();
+  auto* product = extent;
+  int64_t limit = LaunchParams::kMaxGridDimX;
+  int64_t largest_tile = 0;
+  while (auto* tile = getBinary(product, BinaryOpType::CeilDiv)) {
+    const auto bound = launchTileUpperBound(tile->rhs());
+    if (!isSignedScalar(tile->lhs()) || !bound || *bound <= 0 ||
+        limit > max / *bound) {
+      return;
+    }
+    limit *= *bound;
+    largest_tile = std::max(largest_tile, *bound);
+    product = tile->lhs();
+  }
+  // Each positive ceiling division does not increase its nonnegative input.
+  // The largest possible original numerator therefore protects all of the
+  // evaluator's (numerator + divisor - 1) additions.
   auto* mul = getBinary(product, BinaryOpType::Mul);
-  if (!limit || mul == nullptr) {
+  if (mul == nullptr || limit > max - largest_tile) {
     return;
   }
 
   LaunchRangeAssumptions result;
   std::vector<Val*> products;
-  if (tile != nullptr) {
-    collectGroupedProducts(product, products);
-  }
+  collectGroupedProducts(product, products);
   if (!products.empty()) {
-    if (checkLaunchExpression(product, result.launch_checks, *limit) ==
+    if (checkLaunchExpression(product, result.launch_checks, limit) ==
         nullptr) {
       return;
     }
@@ -417,14 +437,13 @@ void appendLaunchAssumptions(
         (lhs->isConst() && rhs->isConst())) {
       return;
     }
-    result.launch_checks.push_back(launchProductFits(lhs, rhs, *limit));
+    result.launch_checks.push_back(launchProductFits(lhs, rhs, limit));
     products = {product};
   }
   for (auto* witness : products) {
     result.assumptions.push_back(
         IrBuilder::leExpr(IrBuilder::create<Val>(0L), witness));
-    const auto upper =
-        witness == product ? *limit : std::numeric_limits<int64_t>::max();
+    const auto upper = witness == product ? limit : max;
     result.assumptions.push_back(
         IrBuilder::leExpr(witness, IrBuilder::create<Val>(upper)));
   }
