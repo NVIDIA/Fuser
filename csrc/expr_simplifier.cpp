@@ -1769,6 +1769,13 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
 
 #undef CACHE_AND_RETURN_LE
 
+DataType resolveIndexDtype(DataType dtype, const Fusion* fusion) {
+  if (dtype == DataType::Index && fusion->isA<kir::Kernel>()) {
+    return fusion->as<kir::Kernel>()->indexType();
+  }
+  return dtype;
+}
+
 // Prove the range of lhs * rhs by dividing the bounds before folding the
 // product. The interval contains zero, so truncation rounds the lower bound
 // up and the upper bound down, for either sign of rhs.
@@ -1781,11 +1788,10 @@ bool isProductInRange(
   if (divisor == 0) {
     return true;
   }
+  dtype = resolveIndexDtype(dtype, lhs->container());
   if (dtype == DataType::Index) {
-    const auto* fusion = lhs->container();
     // Before lowering, the kernel can still select 32-bit indexing.
-    dtype = fusion->isA<kir::Kernel>() ? fusion->as<kir::Kernel>()->indexType()
-                                       : DataType::Int32;
+    dtype = DataType::Int32;
   }
   const auto bits = dataTypeSizeBit(dtype);
   const bool is_unsigned = isUnsignedIntegralType(dtype);
@@ -1904,18 +1910,12 @@ std::optional<ConstantBound> constantBound(
   }
   std::optional<ConstantBound> result;
   if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
-    const auto* fusion = value->container();
-    auto dtype = value->dtype();
-    if (dtype == DataType::Index) {
-      dtype = fusion->isA<kir::Kernel>()
-          ? fusion->as<kir::Kernel>()->indexType()
-          : DataType::Int;
-    }
+    const auto dtype = resolveIndexDtype(value->dtype(), value->container());
     if (!upper) {
       result = ConstantBound{0};
     } else if (dtype == DataType::Int32) {
       result = ConstantBound{std::numeric_limits<int32_t>::max()};
-    } else if (dtype == DataType::Int) {
+    } else if (dtype == DataType::Int || dtype == DataType::Index) {
       const auto max = std::numeric_limits<int64_t>::max();
       const auto limit = inputExtentUpperBound(value).value_or(max);
       result = ConstantBound{.value = limit, .uses_input_shape = limit < max};
@@ -2059,10 +2059,7 @@ bool isProductInRangeWithNonNegativeRhs(
 // Check which scalar expressions codegen emits in a given signed width.
 // An inline operation can promote its operands independently of the Val dtype.
 bool emitsSignedInteger(Val* value, DataType expected) {
-  auto dtype = value->dtype();
-  if (dtype == DataType::Index && value->container()->isA<kir::Kernel>()) {
-    dtype = value->container()->as<kir::Kernel>()->indexType();
-  }
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
   if (dtype != expected || value->isA<NamedScalar>()) {
     return false;
   }
@@ -2899,10 +2896,9 @@ Val* existingPredicateProduct(
   }
   auto* product = remainder->rhs();
   auto* flattened = toFlattenedMul(product->definition());
-  auto dtype = promoteType(threshold->dtype(), denominator->dtype());
-  if (dtype == DataType::Index) {
-    dtype = numerator->kernel()->indexType();
-  }
+  const auto dtype = prove::resolveIndexDtype(
+      promoteType(threshold->dtype(), denominator->dtype()),
+      numerator->container());
   if (flattened == nullptr ||
       (dtype != DataType::Int32 && dtype != DataType::Int) ||
       !prove::emitsSignedInteger(product, dtype) ||
