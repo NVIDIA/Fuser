@@ -1991,9 +1991,8 @@ std::optional<ConstantBound> constantBound(
         const auto limit = result->value;
         result->value = limit / divisor;
         if (op == BinaryOpType::CeilDiv) {
-          result->value = limit < 0
-              ? (limit + (divisor - 1)) / divisor
-              : result->value + (limit % divisor != 0);
+          result->value = limit < 0 ? (limit + (divisor - 1)) / divisor
+                                    : result->value + (limit % divisor != 0);
         }
       }
     }
@@ -2077,7 +2076,8 @@ bool arePartialProductsInRange(
     magnitude_product *= std::max({int64_t{1}, -lower->value, upper->value});
   }
   if (uses_input_shape) {
-    factors.front()->container()->manage(kRequiresExecutorShapeValidation, true);
+    factors.front()->container()->manage(
+        kRequiresExecutorShapeValidation, true);
   }
   return true;
 }
@@ -2512,7 +2512,8 @@ bool isProductBoundedByInputShapeVolume(
     std::span<Val* const> factors,
     const Context& context) {
   const auto shape = getInputShape(factors, PrimDataType::Int);
-  if (shape.empty() || !isProductBoundedByShapeVolume(factors, shape, context)) {
+  if (shape.empty() ||
+      !isProductBoundedByShapeVolume(factors, shape, context)) {
     return false;
   }
   factors.front()->container()->manage(kRequiresExecutorShapeValidation, true);
@@ -2527,10 +2528,12 @@ bool isProductBoundedByInputShapeVolume(
 bool isProductOfNarrowInputAxes(std::span<Val* const> factors) {
   constexpr size_t rank = 3;
   return factors.size() == rank &&
-      std::ranges::all_of(factors, [](Val* factor) {
-        return emitsSignedInteger(factor, DataType::Int32) ||
-            emitsSignedInteger(factor, DataType::Int);
-      }) &&
+      std::ranges::all_of(
+             factors,
+             [](Val* factor) {
+               return emitsSignedInteger(factor, DataType::Int32) ||
+                   emitsSignedInteger(factor, DataType::Int);
+             }) &&
       getInputShape(factors, PrimDataType::Int32).size() == rank;
 }
 
@@ -3094,8 +3097,7 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
          hasCheckedLaunchGrouping(threshold, products) ||
          hasCheckedLaunchGrouping(multiplier, products) ||
          isFlattenedAdd(threshold) || isFlattenedAdd(multiplier) ||
-         !prove::isPredicateProductInRange(
-             threshold, multiplier, context))) {
+         !prove::isPredicateProductInRange(threshold, multiplier, context))) {
       new_rhs =
           existingPredicateProduct(numerator, threshold, multiplier, context);
       if (new_rhs == nullptr) {
