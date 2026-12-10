@@ -21,6 +21,8 @@
 #include <options.h>
 #include "base.h"
 
+#include <c10/util/safe_numerics.h>
+
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -1419,6 +1421,14 @@ bool isValidDenominator(Val* denominator, const Context& context);
 
 namespace prove {
 
+// TensorImpl checks the input element count only on these ATen builds.
+// Other builds can still use bounds with an explicit executor check.
+#if C10_HAS_BUILTIN_OVERFLOW() && !defined(C10_MOBILE)
+constexpr bool kHasCheckedTensorNumel = true;
+#else
+constexpr bool kHasCheckedTensorNumel = false;
+#endif
+
 // Prove properties of values. Note that functions in this namespace return
 // boolean values. If true is returned, then this means the property is
 // successfully proved. If false is returned, then this means that we are unable
@@ -1836,6 +1846,9 @@ std::optional<int64_t> inputExtentUpperBound(Val* value) {
     return std::nullopt;
   }
   const auto volume = getValidatedReshapeInputVolume(extent->tensor);
+  if (!kHasCheckedTensorNumel) {
+    return volume;
+  }
   const auto max = std::numeric_limits<int64_t>::max();
   int64_t other_extents = 1;
   for (const auto& [axis, id] : enumerate(
@@ -2096,6 +2109,9 @@ bool isProductBoundedByShapeVolume(
 bool isProductBoundedByInputShapeVolume(
     std::span<Val* const> factors,
     const Context& context) {
+  if (!kHasCheckedTensorNumel) {
+    return false;
+  }
   TensorView* tensor = nullptr;
   Val* logical_sizes = nullptr;
   std::vector<Val*> shape;

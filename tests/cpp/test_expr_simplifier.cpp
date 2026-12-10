@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 // clang-format on
+#include <c10/util/safe_numerics.h>
+
 #include <cctype>
 #include <deque>
 #include <limits>
@@ -1392,6 +1394,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsMinMaxFactors) {
                   ->sameAs(max_predicate));
 }
 
+#if C10_HAS_BUILTIN_OVERFLOW() && !defined(C10_MOBILE)
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsStaticInputExtent) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(makeConcreteTensor({-1, 100}));
@@ -1456,6 +1459,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
   EXPECT_TRUE(
       simplifyExpr(repeated_axis, {}, assumptions)->sameAs(repeated_axis));
 }
+#endif
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulConstantProductRange) {
   auto check = [](DataType dtype, int64_t threshold, bool in_range) {
