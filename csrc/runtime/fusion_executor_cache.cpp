@@ -345,7 +345,10 @@ float FusionExecutorCache::getMostRecentKernelTimeMs() const {
 
 void FusionExecutorCache::evictCache(size_t cache_id) {
   auto it = id_to_kernel_runtime_.find(cache_id);
-  NVF_ERROR(it != id_to_kernel_runtime_.end());
+  if (it == id_to_kernel_runtime_.end()) {
+    // Input validation may fail before a runtime is cached for this ID.
+    return;
+  }
   it->second->evictCache(cache_id);
   id_to_kernel_runtime_.erase(it);
 }
@@ -411,8 +414,8 @@ FusionKernelRuntime* FusionExecutorCache::getKernelRuntimeFor(
   if (initial_info.isDynamic()) {
     // This class needs to own conc_info so it can be compared in subsequent
     // invocations.
-    reshape_input_bounds = initial_info.validateReshapeInputBounds(args);
     auto expr_eval = executor_utils::bindInputs(args, fusion_.get());
+    reshape_input_bounds = initial_info.validateReshapeInputBounds(args);
     cached_conc_info_.emplace_back(
         std::make_unique<DynamicTransformConcretizationInfo>(
             &initial_info, &expr_eval, &exact_map_));

@@ -491,7 +491,7 @@ DynamicTransformInitialInfo::validateReshapeInputBounds(
   for (const auto* output : dynamic_reshaped_tvs_) {
     auto* input = output->definition()->as<ReshapeOp>()->in()->as<TensorView>();
     const auto volume = fixedReshapeVolume(input, output);
-    if (!output->domain()->hasSymbolicAxis() || !volume) {
+    if (!volume) {
       continue;
     }
     const auto position = std::ranges::find(inputs, input);
