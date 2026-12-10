@@ -689,13 +689,13 @@ TEST_F(ExprSimplifierTest, DoubleDiv) {
 }
 
 TEST_F(ExprSimplifierTest, DoubleDivRepresentableConstantProduct) {
-  auto check = [](DataType dtype, int64_t divisor) {
+  auto check = [](DataType dtype, int64_t left, int64_t right = 2) {
     auto x = IrBuilder::create<Val>(dtype);
-    auto b = IrBuilder::create<Val>(divisor, dtype);
-    auto c = IrBuilder::create<Val>(2L, dtype);
+    auto b = IrBuilder::create<Val>(left, dtype);
+    auto c = IrBuilder::create<Val>(right, dtype);
     auto nested = IrBuilder::divExpr(IrBuilder::divExpr(x, b), c);
     auto combined =
-        IrBuilder::divExpr(x, IrBuilder::create<Val>(divisor * 2, dtype));
+        IrBuilder::divExpr(x, IrBuilder::create<Val>(left * right, dtype));
     EXPECT_TRUE(simplifyExpr(nested)->sameAs(combined));
   };
 
@@ -703,13 +703,15 @@ TEST_F(ExprSimplifierTest, DoubleDivRepresentableConstantProduct) {
   check(DataType::Int, std::numeric_limits<int64_t>::max() / 2);
   check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2);
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2 + 1);
+  check(DataType::Int32, std::numeric_limits<int32_t>::max() / 2 + 1, -2);
+  check(DataType::Int, std::numeric_limits<int64_t>::min() / 2 + 1, -2);
 }
 
 TEST_F(ExprSimplifierTest, DoubleDivSkipsUnsafeConstantProduct) {
-  auto check = [](DataType dtype, int64_t divisor) {
+  auto check = [](DataType dtype, int64_t left, int64_t right = 2) {
     auto x = IrBuilder::create<Val>(dtype);
-    auto b = IrBuilder::create<Val>(divisor, dtype);
-    auto c = IrBuilder::create<Val>(2L, dtype);
+    auto b = IrBuilder::create<Val>(left, dtype);
+    auto c = IrBuilder::create<Val>(right, dtype);
     auto nested = IrBuilder::divExpr(IrBuilder::divExpr(x, b), c);
     EXPECT_TRUE(simplifyExpr(nested)->sameAs(nested));
   };
@@ -718,6 +720,8 @@ TEST_F(ExprSimplifierTest, DoubleDivSkipsUnsafeConstantProduct) {
   check(DataType::Int, std::numeric_limits<int64_t>::max() / 2 + 1);
   check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2 - 1);
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2 - 1);
+  check(DataType::Int32, std::numeric_limits<int32_t>::min() / 2, -2);
+  check(DataType::Int, std::numeric_limits<int64_t>::min() / 2, -2);
   // INT64_MIN fits, but taking its absolute value during further
   // simplification would overflow.
   check(DataType::Int, std::numeric_limits<int64_t>::min() / 2);

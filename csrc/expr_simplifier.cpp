@@ -18,8 +18,6 @@
 #include <options.h>
 #include "base.h"
 
-#include <llvm/Support/MathExtras.h>
-
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -1737,6 +1735,39 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
 
 #undef CACHE_AND_RETURN_LE
 
+// Prove the range of lhs * rhs by dividing the bounds before folding the
+// product. The interval contains zero, so truncation rounds the lower bound
+// up and the upper bound down, for either sign of rhs.
+bool canFoldDivisorProduct(
+    Val* lhs,
+    Val* rhs,
+    DataType dtype,
+    const Context& context) {
+  const auto divisor = static_cast<int64_t>(rhs->value());
+  if (divisor == 0) {
+    return true;
+  }
+  if (dtype == DataType::Index) {
+    const auto* fusion = lhs->container();
+    // Before lowering, the kernel can still select 32-bit indexing.
+    dtype = fusion->isA<kir::Kernel>() ? fusion->as<kir::Kernel>()->indexType()
+                                       : DataType::Int32;
+  }
+  const auto bits = dataTypeSizeBit(dtype);
+  const bool is_unsigned = isUnsignedIntegralType(dtype);
+  const auto magnitude_bits = bits - (is_unsigned ? 0 : 1);
+  const auto max = bits == 64 ? std::numeric_limits<int64_t>::max()
+                              : (int64_t{1} << magnitude_bits) - 1;
+  // Folded integer constants use int64_t. Later simplification takes the
+  // absolute value of the divisor, which also rules out INT64_MIN.
+  const auto signed_min = bits == 64 ? -max : -max - 1;
+  const auto min = is_unsigned ? 0 : signed_min;
+  const auto lower = divisor > 0 ? min / divisor : max / divisor;
+  const auto upper = divisor > 0 ? max / divisor : min / divisor;
+  return greaterEqual(lhs, IrBuilder::create<Val>(lower), context) &&
+      lessEqual(lhs, IrBuilder::create<Val>(upper), context);
+}
+
 } // namespace prove
 
 namespace {
@@ -2158,25 +2189,6 @@ Val* simplifyDivisibleDivMod(Val* value, const Context& context) {
   return value;
 }
 
-// Check the type of the folded constant, independently of the division's type.
-bool fitsDivisorType(int64_t value, DataType dtype, const Fusion* fusion) {
-  if (dtype == DataType::Index) {
-    // Before kernel lowering, the index type can still be either Int32 or Int.
-    dtype = fusion->isA<kir::Kernel>() ? fusion->as<kir::Kernel>()->indexType()
-                                       : DataType::Int32;
-  }
-  const auto bits = dataTypeSizeBit(dtype);
-  if (isUnsignedIntegralType(dtype)) {
-    return value >= 0 &&
-        (bits == 64 || static_cast<uint64_t>(value) < (uint64_t{1} << bits));
-  }
-  if (bits == 64) {
-    return true;
-  }
-  const auto bound = int64_t{1} << (bits - 1);
-  return -bound <= value && value < bound;
-}
-
 // Simplify div and mod by canceling common terms
 //
 // For div, use rule N): a / (b * c) = (a / b) / c to simplify division:
@@ -2210,24 +2222,12 @@ Val* cancelDivMod(Val* value, const Context& context) {
         Val* lhs_rhs = lhs_def->rhs();
         if (lhs_rhs->isConst() && rhs->isConst()) {
           auto dtype = promoteType(lhs_rhs->dtype(), rhs->dtype());
-          if (!isIntegralType(dtype)) {
-            return IrBuilder::divExpr(
-                lhs_lhs, SimplifyingIrBuilder::mulExpr(lhs_rhs, rhs));
-          }
-          int64_t product = 0;
-          if (llvm::MulOverflow(
-                  static_cast<int64_t>(lhs_rhs->value()),
-                  static_cast<int64_t>(rhs->value()),
-                  product) ||
-              !fitsDivisorType(product, dtype, value->container())) {
-            return value;
-          }
-          // Later simplification takes the absolute value of the divisor.
-          if (product == std::numeric_limits<int64_t>::min()) {
+          if (isIntegralType(dtype) &&
+              !prove::canFoldDivisorProduct(lhs_rhs, rhs, dtype, context)) {
             return value;
           }
           return IrBuilder::divExpr(
-              lhs_lhs, IrBuilder::create<Val>(product, dtype));
+              lhs_lhs, SimplifyingIrBuilder::mulExpr(lhs_rhs, rhs));
         }
       }
     }
