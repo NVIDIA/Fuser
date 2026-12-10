@@ -286,6 +286,10 @@ class Context {
     return explicit_less_equal_;
   }
 
+  const std::vector<std::pair<Val*, Val*>>& getRawLessThan() const {
+    return raw_less_than_;
+  }
+
   const std::vector<std::pair<Val*, Val*>>& getRawLessEqual() const {
     return raw_less_equal_;
   }
@@ -452,8 +456,9 @@ class Context {
       return binary != nullptr &&
           binary->getBinaryOpType() == BinaryOpType::Mul;
     };
-    if (explicit_fact && !strict && (is_product(lhs) || is_product(rhs))) {
-      raw_less_equal_.emplace_back(lhs, rhs);
+    if (explicit_fact && (is_product(lhs) || is_product(rhs))) {
+      auto& raw_constraints = strict ? raw_less_than_ : raw_less_equal_;
+      raw_constraints.emplace_back(lhs, rhs);
     }
   }
 
@@ -493,6 +498,7 @@ class Context {
   std::vector<std::pair<Val*, Val*>> less_equal_;
   std::vector<std::pair<Val*, Val*>> explicit_less_than_;
   std::vector<std::pair<Val*, Val*>> explicit_less_equal_;
+  std::vector<std::pair<Val*, Val*>> raw_less_than_;
   std::vector<std::pair<Val*, Val*>> raw_less_equal_;
   DisjointSets<Val*> equalities_;
   std::unordered_map<Val*, Val*> equality_normal_forms_;
@@ -1849,6 +1855,15 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
     if (context.areEqual(denominator, y) &&
         isValidDenominator(denominator, context) && isNonNegative(y, context)) {
       CACHE_AND_RETURN_LT(true);
+    }
+  }
+  // A checked multiplication can retain its original tree through the
+  // rewrite. Match a scoped ordering fact on that exact tree.
+  if (hasPreservedProductGrouping(y, preservedProductGroups(y->container()))) {
+    for (const auto& [a, b] : context.getRawLessThan()) {
+      if (context.areEqual(x, a) && context.areEqual(y, b)) {
+        CACHE_AND_RETURN_LT(true);
+      }
     }
   }
   // x <= a & a < b & b <= y  -->  x < y

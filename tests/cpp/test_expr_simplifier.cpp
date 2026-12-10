@@ -1334,6 +1334,26 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsGroupedFactor) {
   EXPECT_TRUE(simplifyExpr(product, {}, {"i1 >= 0"_})->sameAs(product));
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOrderedProductAssumption) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int);
+  FusionGuard guard(&kernel);
+  auto* index = IrBuilder::create<Val>(DataType::Index);
+  auto* divisor = IrBuilder::create<Val>(DataType::Index);
+  auto* first = IrBuilder::create<Val>(DataType::Index);
+  auto* second = IrBuilder::create<Val>(DataType::Index);
+  auto* threshold = IrBuilder::mulExpr(first, second);
+  auto* product = IrBuilder::mulExpr(threshold, divisor);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(index, divisor), threshold);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(index, kernel.zeroVal()),
+      IrBuilder::gtExpr(divisor, kernel.zeroVal()),
+      IrBuilder::ltExpr(index, product),
+      IrBuilder::leExpr(kernel.zeroVal(), product),
+      IrBuilder::leExpr(product, IrBuilder::create<Val>(100L))};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->isTrue());
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
   EnableOptionsGuard enable_options;
   EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
