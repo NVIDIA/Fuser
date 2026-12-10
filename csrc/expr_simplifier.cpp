@@ -1792,6 +1792,12 @@ std::optional<int64_t> constantBound(
     } else if (dtype == DataType::Int) {
       result = std::numeric_limits<int64_t>::max();
     }
+  } else if (auto* unary = dynamic_cast<UnaryOp*>(value->definition());
+             unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
+             value->dtype() == DataType::Int &&
+             unary->in()->isIntegralScalar() &&
+             !isUnsignedIntegralType(unary->in()->dtype())) {
+    result = constantBound(unary->in(), upper, context);
   } else if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
              binary != nullptr && binary->rhs()->isConst() &&
              binary->rhs()->isIntegralScalar() &&
@@ -1887,7 +1893,9 @@ bool emitsSignedInteger(Val* value, DataType expected) {
     return true;
   }
   if (auto* unary = dynamic_cast<UnaryOp*>(definition)) {
-    return unary->getUnaryOpType() == UnaryOpType::Cast;
+    return unary->getUnaryOpType() == UnaryOpType::Cast ||
+        (unary->getUnaryOpType() == UnaryOpType::Neg &&
+         emitsSignedInteger(unary->in(), expected));
   }
   if (auto* flattened = dynamic_cast<FOp*>(definition); flattened != nullptr &&
       (flattened->getOpType() == BinaryOpType::Add ||
@@ -2315,6 +2323,45 @@ Val* existingPredicateProduct(
       : nullptr;
 }
 
+// Prove that every partial product of the nonnegative factors fits, even
+// after reassociation. Use one for a zero factor in the bound so a zero
+// cannot hide overflow in a partial product evaluated before it.
+Val* boundedPredicateProduct(
+    Val* threshold,
+    Val* denominator,
+    const Context& context) {
+  if (!isFlattenedMul(threshold) && !isFlattenedMul(denominator)) {
+    return nullptr;
+  }
+  std::vector<Val*> factors;
+  for (auto* operand : {threshold, denominator}) {
+    if (auto* mul = toFlattenedMul(operand->definition())) {
+      factors.insert(factors.end(), mul->inputs().begin(), mul->inputs().end());
+    } else {
+      factors.push_back(operand);
+    }
+  }
+  int64_t upper_product = 1;
+  for (auto* factor : factors) {
+    if (isFlattenedAdd(factor) || isFlattenedMul(factor) ||
+        (!prove::emitsSignedInteger(factor, DataType::Int32) &&
+         !prove::emitsSignedInteger(factor, DataType::Int))) {
+      return nullptr;
+    }
+    const auto lower = prove::constantBound(factor, false, context);
+    const auto upper = prove::constantBound(factor, true, context);
+    if (!lower || !upper || *lower < 0 || *upper < *lower ||
+        *upper > std::numeric_limits<int64_t>::max() / upper_product) {
+      return nullptr;
+    }
+    upper_product *= std::max<int64_t>(1, *upper);
+  }
+  for (auto*& factor : factors) {
+    factor = IrBuilder::maybeCastExpr(DataType::Int, factor);
+  }
+  return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
+}
+
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
 // i / d < D into i < d * D
 Val* convertDivToMulInPredicate(Val* value, const Context& context) {
@@ -2357,6 +2404,9 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
              threshold, multiplier, context))) {
       new_rhs =
           existingPredicateProduct(numerator, threshold, multiplier, context);
+      if (new_rhs == nullptr) {
+        new_rhs = boundedPredicateProduct(threshold, multiplier, context);
+      }
       if (new_rhs == nullptr) {
         if ((threshold->isConst() && multiplier->isConst()) ||
             !value->container()->isA<kir::Kernel>() ||

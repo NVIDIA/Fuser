@@ -1270,6 +1270,27 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulReusesRemainderDenominator) {
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->isTrue());
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsEachPartialProduct) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* four = IrBuilder::create<Val>(4L, DataType::Index);
+  auto* size = "T0.logical_size[0]"_;
+  auto* denominator = "T1.logical_size[0]"_;
+  auto* threshold = IrBuilder::mulExpr(
+      four,
+      IrBuilder::maybeCastExpr(
+          DataType::Int, IrBuilder::ceilDivExpr(size, four)));
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, denominator), threshold);
+  auto* simplified = simplifyExpr(
+      predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
+  auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Int);
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulConstantProductRange) {
   auto check = [](DataType dtype, int64_t threshold, bool in_range) {
     auto numerator = IrBuilder::create<Val>(dtype);
