@@ -22,7 +22,6 @@
 #include "base.h"
 
 #include <c10/util/ScopeExit.h>
-#include <c10/util/safe_numerics.h>
 
 #include <cmath>
 #include <functional>
@@ -1640,14 +1639,6 @@ bool isValidDenominator(Val* denominator, const Context& context);
 
 namespace prove {
 
-// TensorImpl checks the input element count only on these ATen builds.
-// Other builds can still use bounds with an explicit executor check.
-#if C10_HAS_BUILTIN_OVERFLOW() && !defined(C10_MOBILE)
-constexpr bool kHasCheckedTensorNumel = true;
-#else
-constexpr bool kHasCheckedTensorNumel = false;
-#endif
-
 // Prove properties of values. Note that functions in this namespace return
 // boolean values. If true is returned, then this means the property is
 // successfully proved. If false is returned, then this means that we are unable
@@ -2116,7 +2107,7 @@ std::optional<InputTensorExtent> inputTensorExtent(Val* value) {
 }
 
 // Input binding checks constant non-broadcast extents. Their product bounds
-// the selected axis through the ATen input tensor's checked element count.
+// the selected axis because a tensor's logical element count fits in int64_t.
 // A validated nonempty fixed reshape also bounds each input axis on its own.
 std::optional<int64_t> inputExtentUpperBound(Val* value) {
   auto extent = inputTensorExtent(value);
@@ -2130,9 +2121,6 @@ std::optional<int64_t> inputExtentUpperBound(Val* value) {
   const auto validated_bound = flatten
       ? std::optional<int64_t>(std::min(*flatten, volume.value_or(max)))
       : volume;
-  if (!kHasCheckedTensorNumel) {
-    return validated_bound;
-  }
   int64_t other_extents = 1;
   for (const auto& [axis, id] : enumerate(
            TensorDomain::noReductions(extent->tensor->getLogicalDomain()))) {
@@ -2628,9 +2616,6 @@ bool isProductBoundedByShapeVolume(
 
 // Identify a single executor input whose distinct axes supply the factors.
 std::vector<Val*> getInputShape(std::span<Val* const> factors) {
-  if (!kHasCheckedTensorNumel) {
-    return {};
-  }
   TensorView* tensor = nullptr;
   Val* logical_sizes = nullptr;
   std::vector<Val*> shape;
