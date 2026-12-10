@@ -370,10 +370,24 @@ std::unordered_set<Val*> getSubexprDependency(
   return result;
 }
 
+const std::string kCheckedLaunchProducts = "checked_launch_products";
+
+bool hasCheckedLaunchGrouping(Val* value) {
+  auto* fusion = value->container();
+  if (!fusion->isA<kir::Kernel>() ||
+      !fusion->hasManaged(kCheckedLaunchProducts)) {
+    return false;
+  }
+  const auto& checked =
+      fusion->getManaged<std::vector<Val*>>(kCheckedLaunchProducts);
+  return std::ranges::find(checked, value) != checked.end();
+}
+
 // Apply `rule` to `value`, if `rule` returns a new `Val*` to replace `value`,
 // then return that new `Val*`, otherwise recursively goes down to its inputs.
 Val* recurseDown(Val* value, std::function<Val*(Val*)> rule) {
-  if (value->isOneOf<TensorView, kir::TensorIndex>()) {
+  if (value->isOneOf<TensorView, kir::TensorIndex>() ||
+      hasCheckedLaunchGrouping(value)) {
     return value;
   }
   auto transformed = rule(value);
@@ -2048,7 +2062,8 @@ bool emitsSignedInteger(Val* value, DataType expected) {
     const auto op = binary->getBinaryOpType();
     if (op == BinaryOpType::Add || op == BinaryOpType::Mul ||
         op == BinaryOpType::Div || op == BinaryOpType::Mod ||
-        op == BinaryOpType::CeilDiv) {
+        op == BinaryOpType::CeilDiv || op == BinaryOpType::Min ||
+        op == BinaryOpType::Max) {
       return emitsSignedInteger(binary->lhs(), expected) &&
           emitsSignedInteger(binary->rhs(), expected);
     }
@@ -2085,6 +2100,21 @@ bool isLaunchProduct(Val* value, Val* lhs, Val* rhs) {
       (multiply->lhs()->sameAs(rhs) && multiply->rhs()->sameAs(lhs));
 }
 
+std::optional<int64_t> tiledGridProductLimit(Val* tile) {
+  if (!tile->isConst() || !tile->isIntegralScalar() ||
+      isUnsignedIntegralType(tile->dtype())) {
+    return std::nullopt;
+  }
+  const auto divisor = tile->value().as<int64_t>();
+  constexpr auto max_grid = LaunchParams::kMaxGridDimX;
+  // The launch evaluator computes (product + divisor - 1) / divisor.
+  if (divisor > 0 &&
+      divisor <= (std::numeric_limits<int64_t>::max() - divisor) / max_grid) {
+    return max_grid * divisor;
+  }
+  return std::nullopt;
+}
+
 // Return a product limit only when the launch is required to cover that exact
 // product, possibly divided by a constant tile size.
 std::optional<int64_t> launchProductLimit(Val* extent, Val* lhs, Val* rhs) {
@@ -2107,15 +2137,8 @@ std::optional<int64_t> launchProductLimit(Val* extent, Val* lhs, Val* rhs) {
     return lhs_limit ? lhs_limit : launchProductLimit(binary->rhs(), lhs, rhs);
   }
   if (binary->getBinaryOpType() == BinaryOpType::CeilDiv &&
-      binary->rhs()->isConst() && binary->rhs()->isIntegralScalar() &&
-      !isUnsignedIntegralType(binary->rhs()->dtype()) &&
       isLaunchProduct(binary->lhs(), lhs, rhs)) {
-    const auto tile = binary->rhs()->value().as<int64_t>();
-    // The launch evaluator computes (product + tile - 1) / tile.
-    if (tile > 0 &&
-        tile <= (std::numeric_limits<int64_t>::max() - tile) / max_grid) {
-      return max_grid * tile;
-    }
+    return tiledGridProductLimit(binary->rhs());
   }
   return std::nullopt;
 }
@@ -2146,9 +2169,190 @@ bool isProductBoundedByLaunch(Val* lhs, Val* rhs, const Context& context) {
   auto* one = IrBuilder::create<Val>(1L);
   auto* limit = IrBuilder::divExpr(
       IrBuilder::create<Val>(*max_product), IrBuilder::maxExpr(rhs_bound, one));
-  lowered->requireLaunchExtent(IrBuilder::logicalOrExpr(
-      IrBuilder::eqExpr(rhs_bound, zero), IrBuilder::leExpr(lhs_bound, limit)));
+  lowered->requireLaunchExtent(
+      IrBuilder::logicalOrExpr(
+          IrBuilder::eqExpr(rhs_bound, zero),
+          IrBuilder::leExpr(lhs_bound, limit)));
   return true;
+}
+
+bool matchesLaunchFactor(Val* raw, Val* factor) {
+  if (raw->sameAs(factor)) {
+    return true;
+  }
+  auto* binary = dynamic_cast<BinaryOp*>(raw->definition());
+  if (binary == nullptr) {
+    return false;
+  }
+  const auto op = binary->getBinaryOpType();
+  if (op == BinaryOpType::CeilDiv) {
+    auto* other = dynamic_cast<BinaryOp*>(factor->definition());
+    return other != nullptr && other->getBinaryOpType() == op &&
+        binary->rhs()->sameAs(other->rhs()) &&
+        matchesLaunchFactor(binary->lhs(), other->lhs());
+  }
+  auto* flattened = dynamic_cast<FOp*>(factor->definition());
+  if ((op != BinaryOpType::Min && op != BinaryOpType::Add) ||
+      flattened == nullptr || flattened->getOpType() != op ||
+      flattened->inputs().size() != 2) {
+    return false;
+  }
+  auto inputs = flattened->inputs();
+  return (binary->lhs()->sameAs(inputs[0]) &&
+          binary->rhs()->sameAs(inputs[1])) ||
+      (binary->lhs()->sameAs(inputs[1]) && binary->rhs()->sameAs(inputs[0]));
+}
+
+void collectLaunchFactors(Val* raw, std::vector<Val*>& factors) {
+  auto* binary = dynamic_cast<BinaryOp*>(raw->definition());
+  if (binary != nullptr && binary->getBinaryOpType() == BinaryOpType::Mul) {
+    collectLaunchFactors(binary->lhs(), factors);
+    collectLaunchFactors(binary->rhs(), factors);
+  } else {
+    factors.push_back(raw);
+  }
+}
+
+BinaryOp* findLaunchProduct(Val* raw, std::span<Val* const> factors) {
+  auto* binary = dynamic_cast<BinaryOp*>(raw->definition());
+  if (binary == nullptr || binary->getBinaryOpType() != BinaryOpType::Mul) {
+    return nullptr;
+  }
+  std::vector<Val*> raw_factors;
+  collectLaunchFactors(raw, raw_factors);
+  if (raw_factors.size() < factors.size()) {
+    return nullptr;
+  }
+  if (raw_factors.size() == factors.size()) {
+    for (auto* factor : factors) {
+      auto found = std::ranges::find_if(raw_factors, [&](Val* raw_factor) {
+        return matchesLaunchFactor(raw_factor, factor);
+      });
+      if (found == raw_factors.end()) {
+        return nullptr;
+      }
+      raw_factors.erase(found);
+    }
+    return binary;
+  }
+  if (auto* found = findLaunchProduct(binary->lhs(), factors)) {
+    return found;
+  }
+  return findLaunchProduct(binary->rhs(), factors);
+}
+
+// Build the host expression from the actual bound input sizes. Its checks run
+// in postorder, so evaluating each operand only uses arithmetic already
+// checked.
+Val* checkedLaunchExpression(Val* raw, std::vector<Val*>& checks) {
+  if (raw->dtype() != DataType::Int &&
+      (raw->dtype() != DataType::Index ||
+       raw->kernel()->indexType() != DataType::Int)) {
+    return nullptr;
+  }
+  if (auto* bound = boundLaunchFactor(raw)) {
+    return bound;
+  }
+  auto* binary = dynamic_cast<BinaryOp*>(raw->definition());
+  if (binary == nullptr) {
+    return nullptr;
+  }
+  const auto op = binary->getBinaryOpType();
+  if (op != BinaryOpType::Min && op != BinaryOpType::Mul &&
+      op != BinaryOpType::Add && op != BinaryOpType::CeilDiv) {
+    return nullptr;
+  }
+  auto* lhs = checkedLaunchExpression(binary->lhs(), checks);
+  auto* rhs = checkedLaunchExpression(binary->rhs(), checks);
+  if (lhs == nullptr || rhs == nullptr) {
+    return nullptr;
+  }
+  if (op == BinaryOpType::Min) {
+    return IrBuilder::minExpr(lhs, rhs);
+  }
+  constexpr auto max = std::numeric_limits<int64_t>::max();
+  if (op == BinaryOpType::Mul) {
+    auto* zero = raw->container()->zeroVal();
+    auto* one = raw->container()->oneVal();
+    auto* limit = IrBuilder::divExpr(
+        IrBuilder::create<Val>(max), IrBuilder::maxExpr(rhs, one));
+    checks.push_back(
+        IrBuilder::logicalOrExpr(
+            IrBuilder::eqExpr(rhs, zero), IrBuilder::leExpr(lhs, limit)));
+    return IrBuilder::mulExpr(lhs, rhs);
+  }
+  if (!rhs->isConst()) {
+    return nullptr;
+  }
+  auto addend = rhs->value().as<int64_t>();
+  if (op == BinaryOpType::CeilDiv && addend == 0) {
+    return nullptr;
+  }
+  checks.push_back(
+      IrBuilder::leExpr(lhs, IrBuilder::create<Val>(max - addend)));
+  return op == BinaryOpType::Add ? IrBuilder::addExpr(lhs, rhs)
+                                 : IrBuilder::ceilDivExpr(lhs, rhs);
+}
+
+Val* checkedGroupedLaunchProduct(
+    std::span<Val* const> factors,
+    const Context& context) {
+  auto* lowered = context.lowered();
+  if (lowered == nullptr || !lowered->hasLaunchExtentValidations() ||
+      lowered->indexType() != DataType::Int ||
+      isOptionEnabled(EnableOption::HostIrJit) ||
+      !std::ranges::all_of(factors, [](Val* factor) {
+        return emitsSignedInteger(factor, DataType::Int);
+      })) {
+    return nullptr;
+  }
+  auto* extent =
+      lowered->info().parallelDimensionMap().getRaw(ParallelType::BIDx);
+  auto* tiled = extent == nullptr
+      ? nullptr
+      : dynamic_cast<BinaryOp*>(extent->definition());
+  if (tiled == nullptr || tiled->getBinaryOpType() != BinaryOpType::CeilDiv) {
+    return nullptr;
+  }
+  const auto limit = tiledGridProductLimit(tiled->rhs());
+  if (!limit) {
+    return nullptr;
+  }
+  auto* product = findLaunchProduct(tiled->lhs(), factors);
+  if (product == nullptr) {
+    return nullptr;
+  }
+  auto* kernel = lowered->kernel();
+  if (kernel->hasManaged(kCheckedLaunchProducts)) {
+    for (auto* checked :
+         kernel->getManaged<std::vector<Val*>>(kCheckedLaunchProducts)) {
+      auto* multiply = checked->definition()->as<BinaryOp>();
+      if (multiply->lhs() == product->lhs() &&
+          multiply->rhs() == product->rhs()) {
+        return checked;
+      }
+    }
+  }
+  std::vector<Val*> checks;
+  auto* checked = checkedLaunchExpression(tiled->lhs(), checks);
+  if (checked == nullptr) {
+    return nullptr;
+  }
+  checks.push_back(IrBuilder::leExpr(checked, IrBuilder::create<Val>(*limit)));
+  for (auto* check : checks) {
+    lowered->requireLaunchExtent(check);
+  }
+
+  // Preserve the launch tree: a zero factor can hide an overflowing product
+  // in a different grouping. Leave the original launch expression available
+  // to the other simplification passes.
+  auto* result = IrBuilder::mulExpr(product->lhs(), product->rhs());
+  if (!kernel->hasManaged(kCheckedLaunchProducts)) {
+    kernel->manage(kCheckedLaunchProducts, std::vector<Val*>{});
+  }
+  kernel->getManaged<std::vector<Val*>>(kCheckedLaunchProducts)
+      .push_back(result);
+  return result;
 }
 
 // On defined evaluations, a widening cast or division by a positive
@@ -2695,13 +2899,20 @@ Val* boundedPredicateProduct(
     Val* denominator,
     const Context& context) {
   const bool grouped = isFlattenedMul(threshold) || isFlattenedMul(denominator);
+  const bool checked_group = hasCheckedLaunchGrouping(threshold) ||
+      hasCheckedLaunchGrouping(denominator);
   std::vector<Val*> factors;
   for (auto* operand : {threshold, denominator}) {
-    if (auto* mul = toFlattenedMul(operand->definition())) {
+    if (hasCheckedLaunchGrouping(operand)) {
+      prove::collectLaunchFactors(operand, factors);
+    } else if (auto* mul = toFlattenedMul(operand->definition())) {
       factors.insert(factors.end(), mul->inputs().begin(), mul->inputs().end());
     } else {
       factors.push_back(operand);
     }
+  }
+  if (checked_group) {
+    return prove::checkedGroupedLaunchProduct(factors, context);
   }
   if (std::ranges::any_of(factors, [](Val* factor) {
         return isFlattenedAdd(factor) || isFlattenedMul(factor) ||
@@ -2730,7 +2941,8 @@ Val* boundedPredicateProduct(
       !prove::isProductBoundedByOutputShapeVolume(factors, context) &&
       (grouped ||
        !prove::isProductBoundedByLaunch(threshold, denominator, context))) {
-    return nullptr;
+    return grouped ? prove::checkedGroupedLaunchProduct(factors, context)
+                   : nullptr;
   }
   if (bounded_by_factors && uses_input_shape) {
     threshold->container()->manage(kRequiresExecutorShapeValidation, true);
@@ -2778,7 +2990,9 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
     Val* new_rhs = nullptr;
     if (!threshold->isOne() && !multiplier->isOne() &&
         (isFlattenedMul(threshold) || isFlattenedMul(multiplier) ||
-         isFlattenedAdd(threshold) || isFlattenedAdd(multiplier) ||
+         hasCheckedLaunchGrouping(threshold) ||
+         hasCheckedLaunchGrouping(multiplier) || isFlattenedAdd(threshold) ||
+         isFlattenedAdd(multiplier) ||
          !prove::isProductInRangeWithNonNegativeRhs(
              threshold, multiplier, context))) {
       new_rhs =

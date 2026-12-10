@@ -636,8 +636,7 @@ void GpuLower::validateLaunchExtents(ExpressionEvaluator& evaluator) const {
          kernel()->getManaged<std::vector<Val*>>(kLaunchExtentValidations)) {
       NVF_CHECK(
           evaluator.evaluate(condition).as<bool>(),
-          "Invalid number of blocks in x direction: launch extent exceeds ",
-          LaunchParams::kMaxGridDimX);
+          "Launch extent exceeds the supported CUDA grid or integer range");
     }
   }
 }
