@@ -2614,7 +2614,8 @@ bool isProductBoundedByShapeVolume(
 }
 
 // Identify a single executor input whose distinct axes supply the factors.
-std::vector<Val*> getInputShape(std::span<Val* const> factors) {
+std::pair<TensorView*, std::vector<Val*>> getInputShape(
+    std::span<Val* const> factors) {
   TensorView* tensor = nullptr;
   Val* logical_sizes = nullptr;
   std::vector<Val*> shape;
@@ -2642,15 +2643,16 @@ std::vector<Val*> getInputShape(std::span<Val* const> factors) {
       shape[axis] = IrBuilder::getItemExpr(logical_sizes, (int64_t)axis);
     }
   }
-  return shape;
+  return {tensor, std::move(shape)};
 }
 
 bool isProductBoundedByInputShapeVolume(
     std::span<Val* const> factors,
     const Context& context) {
-  const auto shape = getInputShape(factors);
-  if (shape.empty() ||
-      !isProductBoundedByShapeVolume(factors, shape, context)) {
+  const auto [tensor, shape] = getInputShape(factors);
+  if (tensor == nullptr ||
+      (!hasConcretizedNonEmptyInputShape(tensor) &&
+       !isProductBoundedByShapeVolume(factors, shape, context))) {
     return false;
   }
   factors.front()->kernel()->requireExecutorValidation();

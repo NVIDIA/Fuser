@@ -28,6 +28,9 @@ namespace nvfuser {
 class Fusion;
 class DynamicTransformInitialInfoBuilder;
 
+//! True when the dynamic runtime's concretization key excludes empty axes.
+bool hasConcretizedNonEmptyInputShape(const TensorView* input);
+
 //! The fixed element count of an input validated by FusionExecutorCache.
 std::optional<int64_t> getValidatedReshapeInputVolume(const TensorView* input);
 
@@ -91,9 +94,11 @@ class DynamicTransformInitialInfo {
   ValidatedReshapeInputBounds validateReshapeInputBounds(
       const KernelArgumentHolder& args) const;
 
-  //! Record checked element counts and extent bounds on the cloned inputs.
-  void recordValidatedReshapeInputBounds(
-      const ValidatedReshapeInputBounds& bounds) const;
+  //! Record tensor shape bounds on the cloned inputs. The list of empty
+  //! extents is part of the runtime's concretization key.
+  void recordInputShapeBounds(
+      const ValidatedReshapeInputBounds& bounds,
+      const std::vector<int64_t>& empty_extents) const;
 
   //! Return a vector of outputs of Resize expressions that have symbolic output
   //! IterTypes

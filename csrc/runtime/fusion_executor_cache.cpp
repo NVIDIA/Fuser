@@ -486,7 +486,8 @@ FusionKernelRuntime* FusionExecutorCache::getKernelRuntimeFor(
         debug() << conc_info->toString() << '\n';
       }
 
-      conc_initial_info.recordValidatedReshapeInputBounds(reshape_input_bounds);
+      conc_initial_info.recordInputShapeBounds(
+          reshape_input_bounds, conc_info->getEmptyExtents());
       DynamicTransform::concretizeFusion(conc_fusion.get(), conc_info);
       // Initial info is used during concretization and is owned by
       // conc_fusion. After concretization, we stop managing it so that we

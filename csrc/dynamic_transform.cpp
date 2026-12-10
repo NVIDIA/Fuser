@@ -326,7 +326,9 @@ DynamicTransformConcretizationInfo::DynamicTransformConcretizationInfo(
 
 namespace {
 
+using NonEmptyInputs = std::unordered_set<const TensorView*>;
 using ReshapeInputVolumes = std::unordered_map<const TensorView*, int64_t>;
+constexpr auto nonempty_inputs_key = "concretized_nonempty_inputs";
 using FlattenInputExtentBounds =
     std::unordered_map<const TensorView*, std::unordered_map<int64_t, int64_t>>;
 constexpr auto reshape_input_volumes_key = "validated_reshape_input_volumes";
@@ -439,6 +441,12 @@ DynamicTransformInitialInfo::InputAxisBounds flattenExtentChecks(
 
 } // namespace
 
+bool hasConcretizedNonEmptyInputShape(const TensorView* input) {
+  auto* fusion = input->container();
+  return fusion->hasManaged(nonempty_inputs_key) &&
+      fusion->getManaged<NonEmptyInputs>(nonempty_inputs_key).contains(input);
+}
+
 std::optional<int64_t> getValidatedReshapeInputVolume(const TensorView* input) {
   auto* fusion = input->container();
   if (!fusion->hasManaged(reshape_input_volumes_key)) {
@@ -542,9 +550,44 @@ DynamicTransformInitialInfo::validateReshapeInputBounds(
   return bounds;
 }
 
-void DynamicTransformInitialInfo::recordValidatedReshapeInputBounds(
-    const ValidatedReshapeInputBounds& bounds) const {
+void DynamicTransformInitialInfo::recordInputShapeBounds(
+    const ValidatedReshapeInputBounds& bounds,
+    const std::vector<int64_t>& empty_extents) const {
   fusion_->stopManaging(flatten_extent_checks_key);
+
+  std::unordered_set<const Val*> nonzero_extents;
+  for (const auto& [index, extent] : enumerate(maybe_zero_extents_)) {
+    if (!std::ranges::binary_search(empty_extents, index)) {
+      nonzero_extents.insert(extent);
+    }
+  }
+  NonEmptyInputs nonempty_inputs;
+  for (const auto* value : fusion_->inputs()) {
+    const auto* input = dynamic_cast<const TensorView*>(value);
+    if (input == nullptr || !hasDirectTensorShape(input)) {
+      continue;
+    }
+    const auto is_positive = [&](const IterDomain* id) {
+      // Binding uses 1 for an unexpanded broadcast even if its raw size is
+      // zero. Only record axes that bind the actual logical size.
+      if (id->isBroadcast() && !id->hasExpandedExtent()) {
+        return false;
+      }
+      auto* extent = id->isBroadcast() ? id->expandedExtent() : id->extent();
+      // Named scalars share evaluator bindings by name.
+      return !extent->isA<NamedScalar>() &&
+          (nonzero_extents.contains(extent) || positiveLiteral(extent));
+    };
+    if (std::ranges::all_of(
+            input->getLogicalDomain() | TensorDomain::kNoReductions,
+            is_positive)) {
+      nonempty_inputs.insert(input);
+    }
+  }
+  if (!nonempty_inputs.empty()) {
+    fusion_->manage(nonempty_inputs_key, std::move(nonempty_inputs));
+  }
+
   ReshapeInputVolumes volumes;
   for (const auto& [index, volume] : bounds.volumes) {
     volumes.emplace(fusion_->inputs().at(index)->as<TensorView>(), volume);
