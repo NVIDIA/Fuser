@@ -1295,8 +1295,8 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsNarrowedThreshold) {
   auto* three = IrBuilder::create<Val>(3L, DataType::Index);
   // An input extent may be negative after packing as Index32. A small
   // upper bound for min does not bound that negative endpoint.
-  auto* threshold =
-      IrBuilder::minExpr("T0.logical_size[1]"_, kernel.oneVal());
+  auto* nine = IrBuilder::create<Val>(9L, DataType::Index);
+  auto* threshold = IrBuilder::minExpr("T0.logical_size[1]"_, nine);
   auto* predicate =
       IrBuilder::ltExpr(IrBuilder::divExpr(numerator, three), threshold);
   auto* simplified = simplifyExpr(
