@@ -1291,6 +1291,49 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsEachPartialProduct) {
   EXPECT_EQ(comparison->rhs()->dtype(), DataType::Int);
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsMinMaxFactors) {
+  auto* i = IrBuilder::create<Val>(DataType::Int);
+  auto* x = IrBuilder::create<Val>(DataType::Int);
+  auto* y = IrBuilder::create<Val>(DataType::Int);
+  auto* d = IrBuilder::create<Val>(DataType::Int);
+  auto* zero = IrBuilder::create<Val>(0L);
+  auto* five = IrBuilder::create<Val>(5L);
+  auto* four = IrBuilder::create<Val>(4L);
+  auto* one = IrBuilder::create<Val>(1L);
+  auto* predicate = IrBuilder::ltExpr(
+      IrBuilder::divExpr(i, d),
+      IrBuilder::mulExpr(
+          IrBuilder::minExpr(x, five), IrBuilder::minExpr(y, four)));
+  const auto upper = std::numeric_limits<int64_t>::max() / 20;
+  std::vector<Val*> assumptions{
+      IrBuilder::geExpr(i, zero),
+      IrBuilder::geExpr(x, zero),
+      IrBuilder::geExpr(y, zero),
+      IrBuilder::geExpr(d, one),
+      IrBuilder::leExpr(d, IrBuilder::create<Val>(upper))};
+  auto* comparison = dynamic_cast<BinaryOp*>(
+      simplifyExpr(predicate, {}, assumptions)->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(i));
+
+  assumptions.back() = IrBuilder::leExpr(d, IrBuilder::create<Val>(upper + 1));
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+
+  auto* two = IrBuilder::create<Val>(2L);
+  auto* max = IrBuilder::maxExpr(x, IrBuilder::create<Val>(-5L));
+  auto* max_predicate = IrBuilder::ltExpr(IrBuilder::divExpr(i, two), max);
+  comparison = dynamic_cast<BinaryOp*>(
+      simplifyExpr(
+          max_predicate,
+          {},
+          {IrBuilder::geExpr(i, zero), IrBuilder::leExpr(x, five)})
+          ->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(i));
+  EXPECT_TRUE(simplifyExpr(max_predicate, {}, {IrBuilder::geExpr(i, zero)})
+                  ->sameAs(max_predicate));
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulConstantProductRange) {
   auto check = [](DataType dtype, int64_t threshold, bool in_range) {
     auto numerator = IrBuilder::create<Val>(dtype);

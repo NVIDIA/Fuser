@@ -1768,6 +1768,8 @@ bool isProductInRange(
       lessEqual(lhs, IrBuilder::create<Val>(upper), context);
 }
 
+bool emitsSignedInteger(Val* value, DataType expected);
+
 // Find an inclusive bound from a literal or a comparison in the context.
 std::optional<int64_t> constantBound(
     Val* value,
@@ -1791,6 +1793,27 @@ std::optional<int64_t> constantBound(
       result = std::numeric_limits<int32_t>::max();
     } else if (dtype == DataType::Int) {
       result = std::numeric_limits<int64_t>::max();
+    }
+  } else if (auto* extremum = dynamic_cast<FOp*>(value->definition());
+             extremum != nullptr &&
+             (extremum->getOpType() == BinaryOpType::Min ||
+              extremum->getOpType() == BinaryOpType::Max) &&
+             (emitsSignedInteger(value, DataType::Int32) ||
+              emitsSignedInteger(value, DataType::Int))) {
+    const bool is_min = extremum->getOpType() == BinaryOpType::Min;
+    // One upper bound suffices for min and one lower bound for max.
+    // In the opposite direction every operand needs a bound.
+    const bool needs_all_bounds = is_min != upper;
+    for (auto* input : extremum->inputs()) {
+      const auto bound = constantBound(input, upper, context);
+      if (!bound) {
+        if (needs_all_bounds) {
+          result.reset();
+          break;
+        }
+      } else if (!result || (is_min ? *bound < *result : *bound > *result)) {
+        result = bound;
+      }
     }
   } else if (auto* unary = dynamic_cast<UnaryOp*>(value->definition());
              unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
@@ -1897,12 +1920,14 @@ bool emitsSignedInteger(Val* value, DataType expected) {
         (unary->getUnaryOpType() == UnaryOpType::Neg &&
          emitsSignedInteger(unary->in(), expected));
   }
-  if (auto* flattened = dynamic_cast<FOp*>(definition); flattened != nullptr &&
-      (flattened->getOpType() == BinaryOpType::Add ||
-       flattened->getOpType() == BinaryOpType::Mul)) {
-    return std::ranges::all_of(flattened->inputs(), [&](Val* input) {
-      return emitsSignedInteger(input, expected);
-    });
+  if (auto* flattened = dynamic_cast<FOp*>(definition)) {
+    const auto op = flattened->getOpType();
+    if (op == BinaryOpType::Add || op == BinaryOpType::Mul ||
+        op == BinaryOpType::Min || op == BinaryOpType::Max) {
+      return std::ranges::all_of(flattened->inputs(), [&](Val* input) {
+        return emitsSignedInteger(input, expected);
+      });
+    }
   }
   if (auto* binary = dynamic_cast<BinaryOp*>(definition)) {
     const auto op = binary->getBinaryOpType();
