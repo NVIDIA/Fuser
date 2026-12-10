@@ -2057,6 +2057,31 @@ bool isPredicateProductInRange(Val* lhs, Val* rhs, const Context& context) {
   return true;
 }
 
+// Bound every partial product after reassociation. A zero factor contributes
+// one to the magnitude so it cannot hide overflow in an earlier product.
+bool arePartialProductsInRange(
+    std::span<Val* const> factors,
+    const Context& context) {
+  bool uses_input_shape = false;
+  int64_t magnitude_product = 1;
+  for (auto* factor : factors) {
+    const auto lower = constantBound(factor, false, context);
+    const auto upper = constantBound(factor, true, context);
+    const auto limit = std::numeric_limits<int64_t>::max() / magnitude_product;
+    if (!lower || !upper || upper->value < lower->value ||
+        lower->value < -limit || upper->value > limit) {
+      return false;
+    }
+    uses_input_shape |= lower->uses_input_shape || upper->uses_input_shape;
+    // The lower bound fits in [-limit, limit], so its negation is safe.
+    magnitude_product *= std::max({int64_t{1}, -lower->value, upper->value});
+  }
+  if (uses_input_shape) {
+    factors.front()->container()->manage(kRequiresExecutorShapeValidation, true);
+  }
+  return true;
+}
+
 // Check which scalar expressions codegen emits in a given signed width.
 // An inline operation can promote its operands independently of the Val dtype.
 bool emitsSignedInteger(Val* value, DataType expected) {
@@ -2889,6 +2914,14 @@ Val* eliminateTrivialPredicate(Val* value, const Context& context) {
   return value;
 }
 
+void appendPredicateFactors(Val* operand, std::vector<Val*>& factors) {
+  if (auto* mul = toFlattenedMul(operand->definition())) {
+    factors.insert(factors.end(), mul->inputs().begin(), mul->inputs().end());
+  } else {
+    factors.push_back(operand);
+  }
+}
+
 // Match (x % E) / d < D when the existing denominator E is exactly D * d.
 // A defined evaluation of the original remainder already evaluates E in the
 // same signed type. Reuse E to preserve its grouping and arithmetic width.
@@ -2917,13 +2950,8 @@ Val* existingPredicateProduct(
     return nullptr;
   }
   std::vector<Val*> factors;
-  for (auto* operand : {threshold, denominator}) {
-    if (auto* mul = toFlattenedMul(operand->definition())) {
-      factors.insert(factors.end(), mul->inputs().begin(), mul->inputs().end());
-    } else {
-      factors.push_back(operand);
-    }
-  }
+  appendPredicateFactors(threshold, factors);
+  appendPredicateFactors(denominator, factors);
   return std::ranges::is_permutation(
              factors,
              flattened->inputs(),
@@ -2932,9 +2960,6 @@ Val* existingPredicateProduct(
       : nullptr;
 }
 
-// Prove that every partial product of the factors fits, even after
-// reassociation. Use one for a zero factor in the magnitude bound so a zero
-// cannot hide overflow in a partial product evaluated before it.
 Val* boundedPredicateProduct(
     Val* threshold,
     Val* denominator,
@@ -2947,10 +2972,8 @@ Val* boundedPredicateProduct(
     if (hasCheckedLaunchGrouping(operand, products)) {
       checked_group = true;
       prove::collectLaunchFactors(operand, factors);
-    } else if (auto* mul = toFlattenedMul(operand->definition())) {
-      factors.insert(factors.end(), mul->inputs().begin(), mul->inputs().end());
     } else {
-      factors.push_back(operand);
+      appendPredicateFactors(operand, factors);
     }
   }
   if (checked_group) {
@@ -2963,31 +2986,10 @@ Val* boundedPredicateProduct(
       })) {
     return nullptr;
   }
-  bool uses_input_shape = false;
-  const bool bounded_by_factors = grouped && [&] {
-    int64_t magnitude_product = 1;
-    for (auto* factor : factors) {
-      const auto lower = prove::constantBound(factor, false, context);
-      const auto upper = prove::constantBound(factor, true, context);
-      const auto limit =
-          std::numeric_limits<int64_t>::max() / magnitude_product;
-      if (!lower || !upper || upper->value < lower->value ||
-          lower->value < -limit || upper->value > limit) {
-        return false;
-      }
-      uses_input_shape |= lower->uses_input_shape || upper->uses_input_shape;
-      // The lower bound fits in [-limit, limit], so its negation is safe.
-      magnitude_product *= std::max({int64_t{1}, -lower->value, upper->value});
-    }
-    return true;
-  }();
-  if (!bounded_by_factors &&
+  if ((!grouped || !prove::arePartialProductsInRange(factors, context)) &&
       !prove::isProductBoundedByInputShapeVolume(factors, context) &&
       !prove::isProductBoundedByOutputShapeVolume(factors, context)) {
     return prove::checkedGridProduct(factors, context);
-  }
-  if (bounded_by_factors && uses_input_shape) {
-    threshold->container()->manage(kRequiresExecutorShapeValidation, true);
   }
   for (auto*& factor : factors) {
     factor = IrBuilder::maybeCastExpr(DataType::Int, factor);
