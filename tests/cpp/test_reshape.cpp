@@ -1246,10 +1246,7 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
 
   const auto check = [&](PrimDataType index_type, bool checked, bool expected) {
     GpuLower lower(&fusion, {.index_type = index_type});
-    if (checked) {
-      lower.enableLaunchExtentValidations();
-    }
-    auto* kernel = lower.run();
+    auto* kernel = lower.run(checked);
     FusionGuard kernel_guard(kernel);
     const auto raw_size = [&](size_t input) {
       auto* tv = kernel->inputs().at(input)->as<TensorView>();
@@ -1264,7 +1261,7 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
             [&](Val* axiom) { return axiom->sameAs(equality); }),
         expected);
     EXPECT_EQ(simplifyExpr(equality)->isTrue(), expected);
-    EXPECT_EQ(kernel->hasManaged(kRequiresExecutorShapeValidation), expected);
+    EXPECT_EQ(kernel->requiresExecutorValidation(), expected);
   };
 
   check(PrimDataType::Int, /*checked=*/true, /*expected=*/true);

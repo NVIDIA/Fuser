@@ -7,12 +7,19 @@
 // clang-format on
 #pragma once
 
+#include <span>
 #include <vector>
 
 namespace nvfuser {
 
 class GpuLower;
 class Val;
+
+// Each set uses the logical element count of one output tensor.
+std::vector<std::vector<Val*>> getOutputShapeAssumptions(
+    Val* original,
+    Val* simplified,
+    std::span<Val* const> assumptions = {});
 
 struct LaunchRangeAssumptions {
   std::vector<Val*> assumptions;

@@ -5,10 +5,9 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 // clang-format on
-#include <device_lower/launch_range_assumptions.h>
 #include <device_lower/lower2device.h>
-#include <device_lower/output_shape_assumptions.h>
 #include <device_lower/pass/magic_zero.h>
+#include <device_lower/predicate_assumptions.h>
 #include <expr_simplifier.h>
 #include <ir/utils.h>
 #include <iter_visitor.h>

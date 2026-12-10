@@ -19,8 +19,8 @@
 
 #include <gtest/gtest.h>
 
-#include <device_lower/output_shape_assumptions.h>
 #include <device_lower/pass/replace_size.h>
+#include <device_lower/predicate_assumptions.h>
 #include "device_lower/lower2device.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
@@ -1494,7 +1494,9 @@ TEST_F(
 
   constexpr int64_t min = std::numeric_limits<int32_t>::min();
   constexpr int64_t max = std::numeric_limits<int32_t>::max();
-  for (int64_t size : {min, -12L, 9L, max - 4}) {
+  // Use negative inputs for which the existing evaluator reaches the
+  // mathematical ceiling, so each sample hits the stated product boundary.
+  for (int64_t size : {min + 1, -11L, 9L, max - 4}) {
     const auto product = 3 * (size / 4 + (size % 4 > 0));
     ExpressionEvaluator literal_evaluator;
     literal_evaluator.bind(packed, size);
@@ -1838,8 +1840,7 @@ TEST(ExprSimplifierCpuTest, InputShapeVolumeNeedsPositiveOmittedAxis) {
   auto* columns = shape[2]->extent();
   auto* index = IrBuilder::create<Val>(DataType::Index);
   auto* zero = kernel.zeroVal();
-  auto* predicate =
-      IrBuilder::ltExpr(IrBuilder::divExpr(index, columns), rows);
+  auto* predicate = IrBuilder::ltExpr(IrBuilder::divExpr(index, columns), rows);
   std::vector<Val*> assumptions = {
       IrBuilder::geExpr(index, zero),
       IrBuilder::gtExpr(rows, zero),

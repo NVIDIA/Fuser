@@ -6,10 +6,8 @@
  */
 // clang-format on
 #include <ATen/cuda/CUDAContext.h>
-#include <device_lower/launch_range_assumptions.h>
 #include <device_lower/lower2device.h>
-#include <device_lower/output_shape_assumptions.h>
-#include <expr_simplifier.h>
+#include <device_lower/predicate_assumptions.h>
 #include <ir/builder.h>
 #include <ir/utils.h>
 #include <multidevice/utils.h>
@@ -84,14 +82,6 @@ void collectShapeProductFactors(Val* value, std::vector<Val*>& factors) {
         binary != nullptr && binary->getBinaryOpType() == BinaryOpType::Mul) {
       collectShapeProductFactors(binary->lhs(), factors);
       collectShapeProductFactors(binary->rhs(), factors);
-      return;
-    }
-    if (auto* flat = dynamic_cast<assoc_comm::FlattenedAssocCommOp*>(
-            value->definition());
-        flat != nullptr && flat->getOpType() == BinaryOpType::Mul) {
-      for (auto* input : flat->inputs()) {
-        collectShapeProductFactors(input, factors);
-      }
       return;
     }
   }
@@ -512,8 +502,7 @@ std::vector<LaunchRangeAssumptions> getLaunchRangeAssumptions(
     GpuLower& lower,
     Val* original,
     Val* simplified) {
-  if (!lower.usesExecutorValidation() ||
-      lower.indexType() != DataType::Int ||
+  if (!lower.usesExecutorValidation() || lower.indexType() != DataType::Int ||
       isOptionEnabled(EnableOption::HostIrJit)) {
     return {};
   }

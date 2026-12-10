@@ -478,12 +478,7 @@ DynamicTransformInitialInfo::validateReshapeInputBounds(
   }
   for (const auto& [input_index, axis, upper_bound] :
        fusion_->getManaged<InputAxisBounds>(flatten_extent_checks_key)) {
-    const auto& argument = args[input_index];
-    if (!argument.is<at::Tensor>() || axis >= argument.as<at::Tensor>().dim()) {
-      // The ordinary input binding reports mismatched tensor types and ranks.
-      continue;
-    }
-    const auto size = argument.as<at::Tensor>().size(axis);
+    const auto size = args[input_index].as<at::Tensor>().size(axis);
     NVF_CHECK(size <= upper_bound, "Flattened extent does not fit in int64_t.");
     bounds.flatten_extents.emplace_back(input_index, axis, upper_bound);
   }
