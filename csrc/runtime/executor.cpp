@@ -339,11 +339,6 @@ LaunchParams KernelExecutor::computeLaunchParams(
   auto data_cache = compileTimeDataCache();
 
   auto lower = compiled_kernel_->lowered().get();
-  for (auto* condition : lower->launchExtentValidations()) {
-    NVF_CHECK(
-        expr_eval.evaluate(condition).as<bool>(),
-        "Launch extent exceeds the supported CUDA grid or integer range");
-  }
   if (compiled_kernel_->getUsedTVs().empty()) {
     compiled_kernel_->setUsedTVs();
   }

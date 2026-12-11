@@ -345,10 +345,7 @@ float FusionExecutorCache::getMostRecentKernelTimeMs() const {
 
 void FusionExecutorCache::evictCache(size_t cache_id) {
   auto it = id_to_kernel_runtime_.find(cache_id);
-  if (it == id_to_kernel_runtime_.end()) {
-    // Input validation may fail before a runtime is cached for this ID.
-    return;
-  }
+  NVF_ERROR(it != id_to_kernel_runtime_.end());
   it->second->evictCache(cache_id);
   id_to_kernel_runtime_.erase(it);
 }
@@ -410,11 +407,9 @@ FusionKernelRuntime* FusionExecutorCache::getKernelRuntimeFor(
 
   // Compute concretization info to use as cache key
   DynamicTransformConcretizationInfo* conc_info = nullptr;
-  DynamicTransformInitialInfo::ValidatedReshapeInputBounds reshape_input_bounds;
   if (initial_info.isDynamic()) {
     // This class needs to own conc_info so it can be compared in subsequent
     // invocations.
-    reshape_input_bounds = initial_info.validateReshapeInputBounds(args);
     auto expr_eval = executor_utils::bindInputs(args, fusion_.get());
     cached_conc_info_.emplace_back(
         std::make_unique<DynamicTransformConcretizationInfo>(
@@ -486,8 +481,7 @@ FusionKernelRuntime* FusionExecutorCache::getKernelRuntimeFor(
         debug() << conc_info->toString() << '\n';
       }
 
-      conc_initial_info.recordInputShapeBounds(
-          reshape_input_bounds, conc_info->getEmptyExtents());
+      conc_initial_info.recordNonEmptyInputShapes(conc_info->getEmptyExtents());
       DynamicTransform::concretizeFusion(conc_fusion.get(), conc_info);
       // Initial info is used during concretization and is owned by
       // conc_fusion. After concretization, we stop managing it so that we

@@ -182,10 +182,8 @@ class Context {
   Context(
       const std::list<VarInfo>& variables,
       std::vector<Val*> assumptions,
-      bool preserve_error,
-      std::span<const GuardedAssumptions> guarded_assumptions)
-      : preserve_error_(preserve_error),
-        guarded_assumptions_(guarded_assumptions) {
+      bool preserve_error)
+      : preserve_error_(preserve_error) {
     var_order_.reserve(variables.size());
     var_set_.reserve(variables.size());
     less_than_.reserve(assumptions.size());
@@ -297,10 +295,6 @@ class Context {
 
   const std::vector<std::pair<Val*, Val*>>& getProductUpperBounds() const {
     return product_upper_bounds_;
-  }
-
-  std::span<const GuardedAssumptions> guardedAssumptions() const {
-    return guarded_assumptions_;
   }
 
   bool areEqual(Val* lhs, Val* rhs) const {
@@ -508,7 +502,6 @@ class Context {
 
  private:
   bool preserve_error_ = false;
-  std::span<const GuardedAssumptions> guarded_assumptions_;
   std::vector<Val*> var_order_;
   std::unordered_set<Val*> var_set_;
   std::unordered_set<Val*> unrolled_loop_index_;
@@ -2128,19 +2121,12 @@ std::optional<InputTensorExtent> inputTensorExtent(Val* value) {
 
 // Input binding checks constant non-broadcast extents. Their product bounds
 // the selected axis because a tensor's logical element count fits in int64_t.
-// A validated nonempty fixed reshape also bounds each input axis on its own.
 std::optional<int64_t> inputExtentUpperBound(Val* value) {
   auto extent = inputTensorExtent(value);
   if (!extent) {
     return std::nullopt;
   }
   const auto max = std::numeric_limits<int64_t>::max();
-  const auto volume = getValidatedReshapeInputVolume(extent->tensor);
-  const auto flatten =
-      getValidatedFlattenInputExtentUpperBound(extent->tensor, extent->axis);
-  const auto validated_bound = flatten
-      ? std::optional<int64_t>(std::min(*flatten, volume.value_or(max)))
-      : volume;
   int64_t other_extents = 1;
   for (const auto& [axis, id] : enumerate(
            TensorDomain::noReductions(extent->tensor->getLogicalDomain()))) {
@@ -2149,15 +2135,15 @@ std::optional<int64_t> inputExtentUpperBound(Val* value) {
     }
     auto* size = id->getMaybeExpandedExtent();
     if (id->isBroadcast() || !size->isConstInt()) {
-      return validated_bound;
+      return std::nullopt;
     }
     const auto dim = size->evaluate().as<int64_t>();
     if (dim <= 0 || dim > max / other_extents) {
-      return validated_bound;
+      return std::nullopt;
     }
     other_extents *= dim;
   }
-  return std::min(max / other_extents, validated_bound.value_or(max));
+  return max / other_extents;
 }
 
 struct ConstantBound {
@@ -2524,32 +2510,35 @@ Val* productFromAssumptions(
       !factors.front()->container()->isA<kir::Kernel>()) {
     return nullptr;
   }
-  const auto match =
-      [&](Val* product, Val* upper, const auto& is_nonnegative) -> Val* {
+  const auto& comparisons = context.getRawLessEqual();
+  for (const auto& [product, upper] : comparisons) {
     auto* multiply = dynamic_cast<BinaryOp*>(product->definition());
     if (multiply == nullptr ||
         multiply->getBinaryOpType() != BinaryOpType::Mul ||
         !upper->isConstInt() || isUnsignedIntegralType(upper->dtype()) ||
         upper->evaluate().as<int64_t>() < 0 ||
         !emitsSignedInteger(product, dtype)) {
-      return nullptr;
+      continue;
     }
     std::vector<Val*> unmatched;
     collectProductFactors(product, unmatched);
     if (unmatched.size() != factors.size()) {
-      return nullptr;
+      continue;
     }
     for (auto* factor : factors) {
       auto member = std::ranges::find_if(unmatched, [&](Val* raw) {
         return sameProductFactor(raw, factor, context);
       });
       if (member == unmatched.end()) {
-        return nullptr;
+        break;
       }
       unmatched.erase(member);
     }
-    if (!is_nonnegative(product)) {
-      return nullptr;
+    if (!unmatched.empty() ||
+        !std::ranges::any_of(comparisons, [&](const auto& lower) {
+          return lower.first->isZero() && lower.second->sameAs(product);
+        })) {
+      continue;
     }
     if (factors.size() == 2 && std::ranges::all_of(factors, [&](Val* factor) {
           return emitsSignedInteger(factor, dtype) && !isFlattenedAdd(factor) &&
@@ -2558,33 +2547,6 @@ Val* productFromAssumptions(
       return maybeFlattenedOpOf(BinaryOpType::Mul, {factors[0], factors[1]});
     }
     return preserveProduct(product);
-  };
-  const auto& comparisons = context.getRawLessEqual();
-  for (const auto& [product, upper] : comparisons) {
-    if (auto* result = match(product, upper, [&](Val* candidate) {
-          return std::ranges::any_of(comparisons, [&](const auto& lower) {
-            return lower.first->isZero() && lower.second->sameAs(candidate);
-          });
-        })) {
-      return result;
-    }
-  }
-  for (const auto& group : context.guardedAssumptions()) {
-    for (auto* assumption : group.assumptions) {
-      auto* comparison = assumption->definition()->as<BinaryOp>();
-      NVF_ERROR(comparison->getBinaryOpType() == BinaryOpType::LE);
-      if (auto* result =
-              match(comparison->lhs(), comparison->rhs(), [&](Val* candidate) {
-                return std::ranges::any_of(group.assumptions, [&](Val* bound) {
-                  auto* lower = bound->definition()->as<BinaryOp>();
-                  return lower->lhs()->isZero() &&
-                      lower->rhs()->sameAs(candidate);
-                });
-              })) {
-        group.on_use();
-        return result;
-      }
-    }
   }
   return nullptr;
 }
@@ -3171,8 +3133,8 @@ Val* boundedPredicateProduct(
         assoc_comm::unflatten(denominator, context));
     return prove::preserveProduct(product);
   }
-  // The checked tensor volume and launch limits here establish an Int64
-  // bound. A narrower product needs its own proof above.
+  // A logical tensor volume establishes an Int64 bound. A narrower
+  // product needs its own proof above.
   if (dtype != DataType::Int) {
     return nullptr;
   }
@@ -4038,19 +4000,8 @@ Val* simplifyExpr(
     const std::list<VarInfo>& variables,
     std::vector<Val*> assumptions,
     bool preserve_error) {
-  return simplifyExpr(
-      value, variables, std::move(assumptions), preserve_error, {});
-}
-
-Val* simplifyExpr(
-    Val* value,
-    const std::list<VarInfo>& variables,
-    std::vector<Val*> assumptions,
-    bool preserve_error,
-    std::span<const GuardedAssumptions> guarded_assumptions) {
   FusionGuard fg(value->fusion());
-  const Context context(
-      variables, std::move(assumptions), preserve_error, guarded_assumptions);
+  const Context context(variables, std::move(assumptions), preserve_error);
   auto logger = debug_print::createLogger(value);
 
   // nullptr -> disable nothing

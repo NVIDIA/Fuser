@@ -12,8 +12,6 @@
 #include <visibility.h>
 
 #include <cstdint>
-#include <functional>
-#include <span>
 #include <vector>
 
 // Note: [The Mathematics of Integer Arithmetic]
@@ -161,20 +159,6 @@ NVF_API Val* simplifyExpr(
     const std::list<VarInfo>& variables = {},
     std::vector<Val*> assumptions = {},
     bool preserve_error = false);
-
-// Conditional bounds and the action that makes them valid for the generated
-// kernel. The prover calls on_use only when it uses a bound for a rewrite.
-struct GuardedAssumptions {
-  std::vector<Val*> assumptions;
-  std::function<void()> on_use;
-};
-
-Val* simplifyExpr(
-    Val* value,
-    const std::list<VarInfo>& variables,
-    std::vector<Val*> assumptions,
-    bool preserve_error,
-    std::span<const GuardedAssumptions> guarded_assumptions);
 
 class Context;
 namespace assoc_comm {

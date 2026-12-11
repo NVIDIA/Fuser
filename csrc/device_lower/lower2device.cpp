@@ -258,20 +258,18 @@ struct LowerGuard {
 } // namespace
 
 kir::Kernel* GpuLower::run(bool executor_validation) {
-  executor_validation_ = executor_validation;
   FusionGuard fg(fusion_);
   LowerGuard lower_guard(this);
   FusionInfoGuard fusion_info_guard(&info_);
 
   // Input sizes have been replaced and the executor has enabled
   // validation of the input bindings this kernel will use.
-  if (usesExecutorValidation() && assumeLogicalSizeEqualities(fusion_)) {
+  if (executor_validation && assumeLogicalSizeEqualities(fusion_)) {
     kernel()->requireExecutorValidation();
   }
   for (auto* assumption : getOutputShapeAssumptions(kernel())) {
     kernel()->assume(assumption);
   }
-  guarded_assumptions_ = getLaunchRangeAssumptions(*this);
 
   // Reorder expressions for loop-nest generation respecting computeAt
   // relationships
@@ -527,15 +525,6 @@ GpuLower* GpuLower::current() {
 
 bool GpuLower::hasCurrent() {
   return active_gpu_lower != nullptr;
-}
-
-void GpuLower::requireLaunchExtent(Val* condition) {
-  if (std::ranges::none_of(launch_extent_validations_, [&](Val* check) {
-        return condition->sameAs(check);
-      })) {
-    launch_extent_validations_.push_back(condition);
-    kernel()->requireExecutorValidation();
-  }
 }
 
 void GpuLower::propagateExprInfo(const Expr* old_expr, const Expr* new_expr) {

@@ -19,8 +19,6 @@
 #include "base.h"
 
 #include <memory>
-#include <optional>
-#include <tuple>
 #include <vector>
 
 namespace nvfuser {
@@ -30,14 +28,6 @@ class DynamicTransformInitialInfoBuilder;
 
 //! True when the dynamic runtime's concretization key excludes empty axes.
 bool hasConcretizedNonEmptyInputShape(const TensorView* input);
-
-//! The fixed element count of an input validated by FusionExecutorCache.
-std::optional<int64_t> getValidatedReshapeInputVolume(const TensorView* input);
-
-//! The upper bound on an input dimension from a validated flatten extent.
-std::optional<int64_t> getValidatedFlattenInputExtentUpperBound(
-    const TensorView* input,
-    int64_t axis);
 
 //! Initial information derived only from the symbolic Fusion without input
 //! sizes
@@ -82,22 +72,8 @@ class DynamicTransformInitialInfo {
     return dynamic_reshaped_tvs_;
   }
 
-  // Positions refer to the original fusion's input and logical axis order.
-  using InputAxisBounds = std::vector<std::tuple<int64_t, int64_t, int64_t>>;
-  struct ValidatedReshapeInputBounds {
-    std::vector<std::pair<int64_t, int64_t>> volumes;
-    InputAxisBounds flatten_extents;
-  };
-
-  //! Check reshape shape preconditions against the actual tensor arguments
-  //! before FusionExecutorCache evaluates shapes or reuses a runtime.
-  ValidatedReshapeInputBounds validateReshapeInputBounds(
-      const KernelArgumentHolder& args) const;
-
-  //! Record tensor shape bounds on the cloned inputs. The list of empty
-  //! extents is part of the runtime's concretization key.
-  void recordInputShapeBounds(
-      const ValidatedReshapeInputBounds& bounds,
+  //! Record inputs whose actual logical axes are nonempty for this key.
+  void recordNonEmptyInputShapes(
       const std::vector<int64_t>& empty_extents) const;
 
   //! Return a vector of outputs of Resize expressions that have symbolic output

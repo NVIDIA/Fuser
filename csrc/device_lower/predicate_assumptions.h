@@ -11,9 +11,7 @@
 
 namespace nvfuser {
 
-class GpuLower;
 class Val;
-struct GuardedAssumptions;
 
 namespace kir {
 class Kernel;
@@ -21,8 +19,5 @@ class Kernel;
 
 // Bounds on the logical element count of each materialized output.
 std::vector<Val*> getOutputShapeAssumptions(kir::Kernel* kernel);
-
-// Bounds on raw grid products, activated by any proof that uses them.
-std::vector<GuardedAssumptions> getLaunchRangeAssumptions(GpuLower& lower);
 
 } // namespace nvfuser

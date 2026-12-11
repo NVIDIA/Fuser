@@ -361,12 +361,8 @@ std::vector<Val*> getAssumptions(const std::vector<kir::ForLoop*>& loops) {
 Val* CommonScalarMap::hoistScalar(
     Val* value,
     const std::vector<kir::ForLoop*>& loops) {
-  value = simplifyExpr(
-      value,
-      getVariableInfo(value, loops),
-      getAssumptions(loops),
-      /*preserve_error=*/false,
-      GpuLower::current()->guardedAssumptions());
+  value =
+      simplifyExpr(value, getVariableInfo(value, loops), getAssumptions(loops));
   std::vector<Val*> seen_subexprs;
   return hoistScalarImpl(
              value,

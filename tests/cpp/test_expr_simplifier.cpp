@@ -1378,37 +1378,27 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOrderedProductAssumption) {
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->isTrue());
 }
 
-TEST_F(ExprSimplifierTest, PredicateProductUsesGuardOnlyWhenNeeded) {
+TEST_F(ExprSimplifierTest, PredicateProductRequiresStaticBound) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int);
   FusionGuard guard(&kernel);
   auto* index = IrBuilder::create<Val>(DataType::Index);
   auto* first = IrBuilder::create<Val>(DataType::Index);
   auto* second = IrBuilder::create<Val>(DataType::Index);
-  auto* product = IrBuilder::mulExpr(first, second);
+  auto* block = NamedScalar::getParallelIndex(ParallelType::BIDx);
+  auto* extent = IrBuilder::mulExpr(first, second);
   auto* predicate = IrBuilder::ltExpr(IrBuilder::divExpr(index, first), second);
-  const std::vector<Val*> assumptions = {
+  std::vector<Val*> assumptions = {
       IrBuilder::geExpr(index, kernel.zeroVal()),
-      IrBuilder::gtExpr(first, kernel.zeroVal())};
+      IrBuilder::gtExpr(first, kernel.zeroVal()),
+      IrBuilder::ltExpr(block, extent)};
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
 
-  int guards_used = 0;
-  const std::vector<GuardedAssumptions> guarded = {{
-      {IrBuilder::leExpr(kernel.zeroVal(), product),
-       IrBuilder::leExpr(product, IrBuilder::create<Val>(100L))},
-      [&] { ++guards_used; },
-  }};
-  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions, false, guarded)
+  assumptions.push_back(IrBuilder::leExpr(first, IrBuilder::create<Val>(10L)));
+  assumptions.push_back(IrBuilder::leExpr(second, IrBuilder::create<Val>(10L)));
+  assumptions.push_back(IrBuilder::geExpr(second, kernel.zeroVal()));
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)
                   ->sameAs(IrBuilder::ltExpr(
                       index, IrBuilder::mulExpr(second, first))));
-  EXPECT_EQ(guards_used, 1);
-
-  auto bounded = assumptions;
-  bounded.push_back(IrBuilder::leExpr(first, IrBuilder::create<Val>(10L)));
-  bounded.push_back(IrBuilder::leExpr(second, IrBuilder::create<Val>(10L)));
-  bounded.push_back(IrBuilder::geExpr(second, kernel.zeroVal()));
-  EXPECT_TRUE(simplifyExpr(predicate, {}, bounded, false, guarded)
-                  ->sameAs(IrBuilder::ltExpr(
-                      index, IrBuilder::mulExpr(second, first))));
-  EXPECT_EQ(guards_used, 1);
 }
 
 TEST_F(ExprSimplifierTest, PredicateProductUsesOrdinaryProductBounds) {

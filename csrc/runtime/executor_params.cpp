@@ -38,7 +38,7 @@ void LaunchParams::assertValid() {
       "Selected invalid number of threads for cuda: ",
       bdimx() * bdimy() * bdimz());
   NVF_ERROR(
-      gdimx() > 0 && gdimx() <= kMaxGridDimX,
+      gdimx() > 0 && gdimx() < (std::int64_t(1) << 32) - 1,
       "Invalid number of blocks in x direction: ",
       gdimx());
   NVF_ERROR(

@@ -25,7 +25,6 @@
 #include "base.h"
 
 #include <functional>
-#include <limits>
 #include <optional>
 
 namespace nvfuser {
@@ -327,13 +326,7 @@ DynamicTransformConcretizationInfo::DynamicTransformConcretizationInfo(
 namespace {
 
 using NonEmptyInputs = std::unordered_set<const TensorView*>;
-using ReshapeInputVolumes = std::unordered_map<const TensorView*, int64_t>;
 constexpr auto nonempty_inputs_key = "concretized_nonempty_inputs";
-using FlattenInputExtentBounds =
-    std::unordered_map<const TensorView*, std::unordered_map<int64_t, int64_t>>;
-constexpr auto reshape_input_volumes_key = "validated_reshape_input_volumes";
-constexpr auto reshape_input_extents_key = "validated_reshape_input_extents";
-constexpr auto flatten_extent_checks_key = "flatten_extent_checks";
 
 bool hasDirectTensorShape(const TensorView* input) {
   return input->isFusionInput() && !input->hasDeviceMesh() &&
@@ -343,100 +336,16 @@ bool hasDirectTensorShape(const TensorView* input) {
       getLastDimAdjustment(input->dtype()).isTrivial();
 }
 
-std::optional<int64_t> positiveLiteral(const Val* size) {
-  // Reshape and expand cast requested sizes to Index.
+bool isPositiveLiteral(const Val* size) {
+  // A logical extent can hold its constant behind an Index cast.
   const auto* cast = dynamic_cast<const UnaryOp*>(size->definition());
   if (cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast &&
       size->dtype() == DataType::Index &&
       cast->in()->dtype() == DataType::Int) {
     size = cast->in();
   }
-  if (!size->isConst() || !size->isIntegralScalar() ||
-      isUnsignedIntegralType(size->dtype())) {
-    return std::nullopt;
-  }
-  const auto extent = size->value().as<int64_t>();
-  return extent > 0 ? std::optional<int64_t>(extent) : std::nullopt;
-}
-
-// Restrict this check to fixed positive target shapes and direct inputs whose
-// logical sizes use the original tensor's element units.
-std::optional<int64_t> fixedReshapeVolume(
-    const TensorView* input,
-    const TensorView* output) {
-  if (!hasDirectTensorShape(input)) {
-    return std::nullopt;
-  }
-  // Binding an unexpanded broadcast axis substitutes 1 for the raw tensor
-  // size, so equality of concretization keys need not distinguish an empty
-  // input from a nonempty input for that axis.
-  if (std::ranges::any_of(input->getLogicalDomain(), [](const auto* id) {
-        return id->isBroadcast() && !id->hasExpandedExtent();
-      })) {
-    return std::nullopt;
-  }
-  int64_t volume = 1;
-  for (const auto* id : output->getLogicalDomain()) {
-    const auto extent = positiveLiteral(id->extent());
-    if (!extent || *extent > std::numeric_limits<int64_t>::max() / volume) {
-      return std::nullopt;
-    }
-    volume *= *extent;
-  }
-  return volume;
-}
-
-// In a flattened logical axis, a merge of an input dimension and a fixed
-// extent must fit the signed host index type. Find its input position without
-// evaluating the merge itself.
-DynamicTransformInitialInfo::InputAxisBounds flattenExtentChecks(
-    Fusion* fusion) {
-  DynamicTransformInitialInfo::InputAxisBounds checks;
-  for (const auto* expr : fusion->exprs()) {
-    const auto* reshape = dynamic_cast<const ReshapeOp*>(expr);
-    if (reshape == nullptr) {
-      continue;
-    }
-    for (const auto* id :
-         reshape->out()->as<TensorView>()->getLogicalDomain()) {
-      if (id->isBroadcast() || !id->isDefinitionType<Merge>()) {
-        continue;
-      }
-      const auto* extent = id->extent();
-      if (extent->dtype() != DataType::Index &&
-          extent->dtype() != DataType::Int) {
-        continue;
-      }
-      const auto* product = dynamic_cast<const BinaryOp*>(extent->definition());
-      if (product == nullptr ||
-          product->getBinaryOpType() != BinaryOpType::Mul) {
-        continue;
-      }
-      const auto* dimension = product->lhs();
-      auto factor = positiveLiteral(product->rhs());
-      if (!factor) {
-        dimension = product->rhs();
-        factor = positiveLiteral(product->lhs());
-      }
-      if (!factor || *factor <= 1 || dimension->isConst()) {
-        continue;
-      }
-      const auto bound = std::numeric_limits<int64_t>::max() / *factor;
-      for (const auto& [input_index, val] : enumerate(fusion->inputs())) {
-        const auto* input = dynamic_cast<const TensorView*>(val);
-        if (input == nullptr || !hasDirectTensorShape(input)) {
-          continue;
-        }
-        for (const auto& [axis, input_id] :
-             enumerate(TensorDomain::noReductions(input->getLogicalDomain()))) {
-          if (!input_id->isBroadcast() && input_id->extent() == dimension) {
-            checks.emplace_back(input_index, axis, bound);
-          }
-        }
-      }
-    }
-  }
-  return checks;
+  return size->isConst() && size->isIntegralScalar() &&
+      !isUnsignedIntegralType(size->dtype()) && size->value().as<int64_t>() > 0;
 }
 
 } // namespace
@@ -447,114 +356,8 @@ bool hasConcretizedNonEmptyInputShape(const TensorView* input) {
       fusion->getManaged<NonEmptyInputs>(nonempty_inputs_key).contains(input);
 }
 
-std::optional<int64_t> getValidatedReshapeInputVolume(const TensorView* input) {
-  auto* fusion = input->container();
-  if (!fusion->hasManaged(reshape_input_volumes_key)) {
-    return std::nullopt;
-  }
-  const auto& volumes =
-      fusion->getManaged<ReshapeInputVolumes>(reshape_input_volumes_key);
-  auto it = volumes.find(input);
-  return it == volumes.end() ? std::nullopt
-                             : std::optional<int64_t>(it->second);
-}
-
-std::optional<int64_t> getValidatedFlattenInputExtentUpperBound(
-    const TensorView* input,
-    int64_t axis) {
-  auto* fusion = input->container();
-  if (!fusion->hasManaged(reshape_input_extents_key)) {
-    return std::nullopt;
-  }
-  const auto& extents =
-      fusion->getManaged<FlattenInputExtentBounds>(reshape_input_extents_key);
-  const auto it = extents.find(input);
-  if (it == extents.end()) {
-    return std::nullopt;
-  }
-  const auto bound = it->second.find(axis);
-  return bound == it->second.end() ? std::nullopt
-                                   : std::optional<int64_t>(bound->second);
-}
-
-DynamicTransformInitialInfo::ValidatedReshapeInputBounds
-DynamicTransformInitialInfo::validateReshapeInputBounds(
-    const KernelArgumentHolder& args) const {
-  ValidatedReshapeInputBounds bounds;
-  const auto& inputs = fusion_->inputs();
-  if (args.size() < std::ssize(inputs)) {
-    return bounds;
-  }
-  // Leave malformed inputs to the regular binder. Check the raw shapes
-  // before it can evaluate a derived extent.
-  const auto tensorArgument = [&](size_t index) -> const at::Tensor* {
-    const auto& argument = args[index];
-    if (!argument.is<at::Tensor>()) {
-      return nullptr;
-    }
-    const auto& tensor = argument.as<at::Tensor>();
-    auto* input = inputs[index]->as<TensorView>();
-    return tensor.defined() &&
-            tensor.dim() ==
-                std::ssize(
-                    TensorDomain::noReductions(input->getLogicalDomain()))
-        ? &tensor
-        : nullptr;
-  };
-  if (!fusion_->hasManaged(flatten_extent_checks_key)) {
-    fusion_->manage(flatten_extent_checks_key, flattenExtentChecks(fusion_));
-  }
-  for (const auto& [input_index, axis, upper_bound] :
-       fusion_->getManaged<InputAxisBounds>(flatten_extent_checks_key)) {
-    const auto* tensor = tensorArgument(input_index);
-    if (tensor == nullptr) {
-      continue;
-    }
-    NVF_CHECK(
-        tensor->size(axis) <= upper_bound,
-        "Flattened extent does not fit in int64_t.");
-    bounds.flatten_extents.emplace_back(input_index, axis, upper_bound);
-  }
-  for (const auto* output : dynamic_reshaped_tvs_) {
-    auto* input = output->definition()->as<ReshapeOp>()->in()->as<TensorView>();
-    const auto volume = fixedReshapeVolume(input, output);
-    if (!volume) {
-      continue;
-    }
-    const auto position = std::ranges::find(inputs, input);
-    NVF_ERROR(position != inputs.end());
-    const auto index = std::distance(inputs.begin(), position);
-    const auto* tensor = tensorArgument(index);
-    if (tensor == nullptr) {
-      continue;
-    }
-    const auto sizes = tensor->sizes();
-    // Empty reshapes are handled separately during concretization.
-    if (std::ranges::find(sizes, 0) != sizes.end()) {
-      continue;
-    }
-    // Confirm the product by dividing the known volume by each input axis.
-    // This also works when ATen does not check numel for overflow.
-    auto remaining = *volume;
-    for (const auto size : sizes) {
-      NVF_CHECK(
-          size > 0 && remaining % size == 0,
-          "Total element counts across view operation must match.");
-      remaining /= size;
-    }
-    NVF_CHECK(
-        remaining == 1,
-        "Total element counts across view operation must match.");
-    bounds.volumes.emplace_back(index, *volume);
-  }
-  return bounds;
-}
-
-void DynamicTransformInitialInfo::recordInputShapeBounds(
-    const ValidatedReshapeInputBounds& bounds,
+void DynamicTransformInitialInfo::recordNonEmptyInputShapes(
     const std::vector<int64_t>& empty_extents) const {
-  fusion_->stopManaging(flatten_extent_checks_key);
-
   std::unordered_set<const Val*> nonzero_extents;
   for (const auto& [index, extent] : enumerate(maybe_zero_extents_)) {
     if (!std::ranges::binary_search(empty_extents, index)) {
@@ -576,7 +379,7 @@ void DynamicTransformInitialInfo::recordInputShapeBounds(
       auto* extent = id->isBroadcast() ? id->expandedExtent() : id->extent();
       // Named scalars share evaluator bindings by name.
       return !extent->isA<NamedScalar>() &&
-          (nonzero_extents.contains(extent) || positiveLiteral(extent));
+          (nonzero_extents.contains(extent) || isPositiveLiteral(extent));
     };
     if (std::ranges::all_of(
             input->getLogicalDomain() | TensorDomain::kNoReductions,
@@ -586,26 +389,6 @@ void DynamicTransformInitialInfo::recordInputShapeBounds(
   }
   if (!nonempty_inputs.empty()) {
     fusion_->manage(nonempty_inputs_key, std::move(nonempty_inputs));
-  }
-
-  ReshapeInputVolumes volumes;
-  for (const auto& [index, volume] : bounds.volumes) {
-    volumes.emplace(fusion_->inputs().at(index)->as<TensorView>(), volume);
-  }
-  if (!volumes.empty()) {
-    fusion_->manage(reshape_input_volumes_key, std::move(volumes));
-  }
-
-  FlattenInputExtentBounds extents;
-  for (const auto& [index, axis, bound] : bounds.flatten_extents) {
-    auto& axes = extents[fusion_->inputs().at(index)->as<TensorView>()];
-    const auto [it, inserted] = axes.try_emplace(axis, bound);
-    if (!inserted) {
-      it->second = std::min(it->second, bound);
-    }
-  }
-  if (!extents.empty()) {
-    fusion_->manage(reshape_input_extents_key, std::move(extents));
   }
 }
 

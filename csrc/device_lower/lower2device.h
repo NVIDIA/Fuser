@@ -300,20 +300,6 @@ class GpuLower : public NonCopyable {
     return validations_;
   }
 
-  bool usesExecutorValidation() const {
-    return executor_validation_;
-  }
-
-  const std::vector<GuardedAssumptions>& guardedAssumptions() const {
-    return guarded_assumptions_;
-  }
-
-  // The executor checks these predicates before evaluating the launch extent.
-  void requireLaunchExtent(Val* condition);
-  const std::vector<Val*>& launchExtentValidations() const {
-    return launch_extent_validations_;
-  }
-
   // Get the index variable assigned for a given loop ID. Currently
   //  it's a wrapper around ComputeAtMap::getIndexVariable or
   // IdModel::getLoopIndexVariable if IdModelEnableOption::Loop is
@@ -454,9 +440,6 @@ class GpuLower : public NonCopyable {
   //! "extent mod split_factor == 0" and an error message for divisibility check
   //! for vectorization.
   std::vector<std::pair<const Val*, std::string>> validations_;
-  std::vector<GuardedAssumptions> guarded_assumptions_;
-  std::vector<Val*> launch_extent_validations_;
-  bool executor_validation_ = false;
 
   Fusion* fusion_ = nullptr;
 
