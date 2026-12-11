@@ -1673,12 +1673,12 @@ bool greaterEqual(Val* x, Val* y, const Context& context) {
   return lessEqual(y, x, context);
 }
 
-bool isPositive(Val* value, const Context& context) {
-  auto zero = IrBuilder::create<Val>(0L, value->getDataType());
-  return greaterThan(value, zero, context);
-}
-
 enum class SignDomain { Logical, Emitted };
+
+bool isPositive(
+    Val* value,
+    const Context& context,
+    SignDomain domain = SignDomain::Logical);
 
 bool isNonNegative(
     Val* value,
@@ -2303,6 +2303,19 @@ std::optional<int64_t> constantBound(
     }
   }
   return result;
+}
+
+bool isPositive(Val* value, const Context& context, SignDomain domain) {
+  if (domain == SignDomain::Emitted) {
+    const auto lower = constantBound(
+        value, /*upper=*/false, context, {.use_inherited_ordering = false});
+    return lower && *lower > 0;
+  }
+  if (ir_utils::isTensorSize(value)) {
+    return true;
+  }
+  auto* zero = IrBuilder::create<Val>(0L, value->getDataType());
+  return greaterThan(value, zero, context);
 }
 
 bool isNonNegative(Val* value, const Context& context, SignDomain domain) {
@@ -3255,14 +3268,8 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
         context.preserveError() || numerator->dtype() != product_dtype) {
       return value;
     }
-    // A raw tensor extent can be zero outside the normal concretized path.
-    // The signed-numerator identity requires D > 0 on this device path.
-    const auto threshold_lower = prove::constantBound(
-        rhs,
-        /*upper=*/false,
-        context,
-        {.use_inherited_ordering = false});
-    if (!threshold_lower || *threshold_lower <= 0 ||
+    // The signed-numerator identity requires a positive emitted threshold.
+    if (!prove::isPositive(rhs, context, prove::SignDomain::Emitted) ||
         !prove::isPredicateProductInRange(rhs, denominator, dtype, context)) {
       return value;
     }
