@@ -17,6 +17,10 @@
 
 #include <device_lower/pass/replace_size.h>
 
+#include <algorithm>
+#include <limits>
+#include <span>
+
 namespace nvfuser {
 
 namespace {
@@ -153,19 +157,14 @@ std::unordered_map<Val*, Val*> getSimplificationMap(Fusion* fusion) {
 
 // Exact-mapped logical sizes share their extent after substitution. Keep
 // that equality for the individual metadata reads that may remain in KIR.
-void recordInputSizeEqualities(Fusion* fusion) {
-  if (!fusion->isA<kir::Kernel>() ||
-      fusion->as<kir::Kernel>()->indexType() != PrimDataType::Int) {
-    return;
-  }
-
+void recordInputSizeEqualities(kir::Kernel* kernel) {
   const auto raw_size = [](TensorView* tensor, int64_t axis) {
     return IrBuilder::getItemExpr(
         IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tensor), "logical_size"),
         axis);
   };
   std::unordered_map<Val*, std::pair<TensorView*, int64_t>> first_axis;
-  for (auto* input : fusion->inputs()) {
+  for (auto* input : kernel->inputs()) {
     auto* tensor = dynamic_cast<TensorView*>(input);
     if (tensor == nullptr || !hasPlainInputSizes(tensor)) {
       continue;
@@ -183,10 +182,81 @@ void recordInputSizeEqualities(Fusion* fusion) {
       const auto [it, inserted] = first_axis.try_emplace(extent, tensor, axis);
       if (!inserted) {
         const auto& [other_tensor, other_axis] = it->second;
-        fusion->assumeEqual(
+        kernel->assumeEqual(
             raw_size(tensor, axis), raw_size(other_tensor, other_axis));
       }
     }
+  }
+}
+
+std::vector<Val*> getMaterializedOutputShape(kir::Kernel* kernel, Val* output) {
+  auto* tv = dynamic_cast<TensorView*>(output);
+  if (tv == nullptr || tv->isFusionInput() ||
+      kernel->getOutputAlias(tv).type != AllocationType::New ||
+      !getLastDimAdjustment(tv->dtype()).isTrivial()) {
+    return {};
+  }
+
+  // replaceSymbolicSizes substitutes the same scalar for exact-mapped
+  // extents. Keep each logical axis separately, including repeated extents.
+  // The bound describes the logical shape for any allocation layout. Use
+  // extents available from the kernel inputs.
+  std::vector<Val*> shape;
+  shape.reserve(tv->getLogicalDomain().size());
+  for (auto* id : tv->getLogicalDomain()) {
+    if (id->isReduction() || id->isStride()) {
+      continue;
+    }
+    auto* extent = id->getMaybeExpandedExtent();
+    if (extent->dtype() != DataType::Index &&
+        extent->dtype() != DataType::Int) {
+      return {};
+    }
+    if (!extent->isConst()) {
+      if (!ir_utils::isTensorSize(extent)) {
+        return {};
+      }
+      auto* item = extent->definition()->as<GetItem>();
+      auto* attr = item->array()->definition()->as<GetAttr>();
+      auto* metadata = attr->struct_()->definition()->as<GetMetaData>();
+      auto* source = metadata->in()->as<TensorView>();
+      if (attr->attr() != "logical_size" || !source->isFusionInput() ||
+          !getLastDimAdjustment(source->dtype()).isTrivial()) {
+        return {};
+      }
+    }
+    shape.push_back(extent);
+  }
+  return shape;
+}
+
+void recordOutputSizeBounds(kir::Kernel* kernel) {
+  // Device and stream parallel types may propagate to other axes after size
+  // substitution. A local tensor then need not bound the global shape.
+  if (std::ranges::any_of(kernel->vals(), [](Val* value) {
+        auto* id = dynamic_cast<IterDomain*>(value);
+        return id != nullptr && (id->isDeviceDim() || id->isStream());
+      })) {
+    return;
+  }
+
+  for (auto* output : kernel->outputs()) {
+    auto shape = getMaterializedOutputShape(kernel, output);
+    const auto first_symbolic = std::ranges::find_if(
+        shape, [](Val* extent) { return !extent->isConst(); });
+    if (first_symbolic == shape.end()) {
+      continue;
+    }
+    // Start with a symbolic axis to avoid folding a literal prefix. That
+    // prefix could overflow even when an empty output has zero volume.
+    std::iter_swap(shape.begin(), first_symbolic);
+    auto* volume = shape.front();
+    for (auto* extent : std::span(shape).subspan(1)) {
+      volume = IrBuilder::mulExpr(volume, extent);
+    }
+    auto* max = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
+    kernel->assume(IrBuilder::leExpr(kernel->zeroVal(), volume));
+    kernel->assume(IrBuilder::leExpr(volume, max));
   }
 }
 
@@ -342,7 +412,11 @@ void replaceSymbolicSizes(Fusion* fusion) {
       fusion->registerExactMapping(first_id, get_maybe_mutated(id));
     }
   }
-  recordInputSizeEqualities(fusion);
+  if (auto* kernel = dynamic_cast<kir::Kernel*>(fusion);
+      kernel != nullptr && kernel->indexType() == PrimDataType::Int) {
+    recordInputSizeEqualities(kernel);
+    recordOutputSizeBounds(kernel);
+  }
 }
 
 } // namespace nvfuser

@@ -31,7 +31,6 @@
 #include <device_lower/pass/unroll.h>
 #include <device_lower/pass/vectorize_welford.h>
 #include <device_lower/pass/warp_reduce.h>
-#include <device_lower/predicate_assumptions.h>
 #include <device_lower/utils.h>
 #include <device_lower/validation.h>
 #include <expr_simplifier.h>
@@ -261,10 +260,6 @@ kir::Kernel* GpuLower::run() {
   FusionGuard fg(fusion_);
   LowerGuard lower_guard(this);
   FusionInfoGuard fusion_info_guard(&info_);
-
-  for (auto* assumption : getOutputShapeAssumptions(kernel())) {
-    kernel()->assume(assumption);
-  }
 
   // Reorder expressions for loop-nest generation respecting computeAt
   // relationships

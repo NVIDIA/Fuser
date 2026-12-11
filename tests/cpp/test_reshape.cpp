@@ -20,7 +20,7 @@
 #include "codegen.h"
 #include "device_lower/analysis/divisible_split.h"
 #include "device_lower/lower2device.h"
-#include "device_lower/predicate_assumptions.h"
+#include "device_lower/pass/replace_size.h"
 #include "disjoint_set.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
@@ -1279,28 +1279,42 @@ TEST_F(ReshapeTest, OutputVolumeUsesNativeIndexWidth) {
   FusionGuard guard(&fusion);
   auto* input = makeContigTensor(3);
   fusion.addInput(input);
-  fusion.addOutput(sin(input));
+  fusion.addOutput(cos(sin(input)));
 
-  for (auto index_type : {PrimDataType::Int, PrimDataType::Int32}) {
-    GpuLower lowered(&fusion, {.index_type = index_type});
-    auto* kernel = lowered.kernel();
+  const auto check_bounds = [](kir::Kernel* kernel, bool expected) {
     FusionGuard kernel_guard(kernel);
-    auto assumptions = getOutputShapeAssumptions(kernel);
-    if (index_type == PrimDataType::Int32) {
-      EXPECT_TRUE(assumptions.empty());
-      continue;
-    }
-
-    ASSERT_EQ(assumptions.size(), 2);
     const auto& axes =
         kernel->outputs().front()->as<TensorView>()->getLogicalDomain();
     auto* volume = IrBuilder::mulExpr(
         IrBuilder::mulExpr(axes.at(0)->extent(), axes.at(1)->extent()),
         axes.at(2)->extent());
     auto* max = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
-    EXPECT_TRUE(assumptions.at(0)->sameAs(
-        IrBuilder::leExpr(kernel->zeroVal(), volume)));
-    EXPECT_TRUE(assumptions.at(1)->sameAs(IrBuilder::leExpr(volume, max)));
+    for (auto* bound :
+         {IrBuilder::leExpr(kernel->zeroVal(), volume),
+          IrBuilder::leExpr(volume, max)}) {
+      EXPECT_EQ(
+          std::ranges::any_of(
+              kernel->axioms(),
+              [&](Val* axiom) { return axiom->sameAs(bound); }),
+          expected);
+    }
+  };
+
+  for (auto index_type : {PrimDataType::Int, PrimDataType::Int32}) {
+    GpuLower lowered(&fusion, {.index_type = index_type});
+    check_bounds(lowered.kernel(), index_type == PrimDataType::Int);
+  }
+
+  for (auto parallel_type :
+       {ParallelType::Serial, ParallelType::DIDx, ParallelType::Stream}) {
+    kir::Kernel kernel(&fusion, PrimDataType::Int);
+    FusionGuard kernel_guard(&kernel);
+    // Before propagation, only the intermediate tensor has this annotation.
+    auto* intermediate =
+        kernel.outputs().front()->definition()->input(0)->as<TensorView>();
+    intermediate->axis(0)->parallelize(parallel_type);
+    replaceSymbolicSizes(&kernel);
+    check_bounds(&kernel, parallel_type == ParallelType::Serial);
   }
 }
 

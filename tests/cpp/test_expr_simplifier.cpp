@@ -20,7 +20,6 @@
 #include <gtest/gtest.h>
 
 #include <device_lower/pass/replace_size.h>
-#include <device_lower/predicate_assumptions.h>
 #include "device_lower/lower2device.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
@@ -1471,10 +1470,6 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
       IrBuilder::gtExpr(divisor, kernel->zeroVal()),
       IrBuilder::gtExpr(threshold, kernel->zeroVal())};
 
-  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
-  for (auto* axiom : getOutputShapeAssumptions(kernel)) {
-    kernel->assume(axiom);
-  }
   auto* simplified = simplifyExpr(predicate, {}, assumptions);
   auto* comparison = simplified->definition()->as<BinaryOp>();
   EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
