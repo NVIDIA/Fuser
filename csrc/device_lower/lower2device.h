@@ -77,7 +77,7 @@ class GpuLower : public NonCopyable {
 
   //! Actually run the lowering by executing the passes in the order given by
   //! passes_
-  NVF_API kir::Kernel* run(bool executor_validation = false);
+  NVF_API kir::Kernel* run();
 
   const PrimDataType& indexType() const {
     return cparams_.index_type.value();

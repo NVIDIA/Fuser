@@ -257,16 +257,11 @@ struct LowerGuard {
 
 } // namespace
 
-kir::Kernel* GpuLower::run(bool executor_validation) {
+kir::Kernel* GpuLower::run() {
   FusionGuard fg(fusion_);
   LowerGuard lower_guard(this);
   FusionInfoGuard fusion_info_guard(&info_);
 
-  // Input sizes have been replaced and the executor has enabled
-  // validation of the input bindings this kernel will use.
-  if (executor_validation && assumeLogicalSizeEqualities(fusion_)) {
-    kernel()->requireExecutorValidation();
-  }
   for (auto* assumption : getOutputShapeAssumptions(kernel())) {
     kernel()->assume(assumption);
   }

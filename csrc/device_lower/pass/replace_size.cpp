@@ -13,7 +13,6 @@
 #include <kernel.h>
 #include <logical_domain_map.h>
 #include <multidevice/utils.h>
-#include <options.h>
 #include <val_graph.h>
 
 #include <device_lower/pass/replace_size.h>
@@ -152,65 +151,46 @@ std::unordered_map<Val*, Val*> getSimplificationMap(Fusion* fusion) {
   return simplification_map;
 }
 
-} // namespace
-
-// The checked executor binds both axes to the identical value, validating
-// repeated bindings for equality. Use only raw logical metadata for native
-// 64-bit inputs, where the value checked on the host is the value on device.
-bool assumeLogicalSizeEqualities(Fusion* fusion) {
+// Exact-mapped logical sizes share their extent after substitution. Keep
+// that equality for the individual metadata reads that may remain in KIR.
+void recordInputSizeEqualities(Fusion* fusion) {
   if (!fusion->isA<kir::Kernel>() ||
-      fusion->as<kir::Kernel>()->indexType() != PrimDataType::Int ||
-      isOptionEnabled(EnableOption::HostIrJit)) {
-    return false;
+      fusion->as<kir::Kernel>()->indexType() != PrimDataType::Int) {
+    return;
   }
-  bool assumed = false;
+
+  const auto raw_size = [](TensorView* tensor, int64_t axis) {
+    return IrBuilder::getItemExpr(
+        IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tensor), "logical_size"),
+        axis);
+  };
+  std::unordered_map<Val*, std::pair<TensorView*, int64_t>> first_axis;
   for (auto* input : fusion->inputs()) {
-    auto* tv = dynamic_cast<TensorView*>(input);
-    if (tv == nullptr || !hasPlainInputSizes(tv)) {
+    auto* tensor = dynamic_cast<TensorView*>(input);
+    if (tensor == nullptr || !hasPlainInputSizes(tensor)) {
       continue;
     }
     for (const auto& [axis, id] :
-         enumerate(TensorDomain::noReductions(tv->getLogicalDomain()))) {
-      auto* canonical = id->getMaybeExpandedExtent();
-      if (!bindsLogicalSize(id) || canonical->dtype() != DataType::Index) {
+         enumerate(TensorDomain::noReductions(tensor->getLogicalDomain()))) {
+      if (!bindsLogicalSize(id)) {
         continue;
       }
-      auto* item = dynamic_cast<GetItem*>(canonical->definition());
-      auto* attr = item == nullptr
-          ? nullptr
-          : dynamic_cast<GetAttr*>(item->array()->definition());
-      if (attr == nullptr || attr->attr() != "logical_size" ||
-          !item->index()->isConst()) {
+      auto* extent = id->isBroadcast() ? id->expandedExtent() : id->extent();
+      // Named scalars can share an evaluator binding by name.
+      if (extent->dtype() != DataType::Index || extent->isA<NamedScalar>()) {
         continue;
       }
-      auto* metadata =
-          dynamic_cast<GetMetaData*>(attr->struct_()->definition());
-      auto* source = metadata == nullptr
-          ? nullptr
-          : dynamic_cast<TensorView*>(metadata->in());
-      if (source == nullptr || !hasPlainInputSizes(source)) {
-        continue;
+      const auto [it, inserted] = first_axis.try_emplace(extent, tensor, axis);
+      if (!inserted) {
+        const auto& [other_tensor, other_axis] = it->second;
+        fusion->assumeEqual(
+            raw_size(tensor, axis), raw_size(other_tensor, other_axis));
       }
-      const auto source_axis = item->index()->value().as<int64_t>();
-      if (source == tv && source_axis == axis) {
-        continue;
-      }
-      const auto source_domain =
-          TensorDomain::noReductions(source->getLogicalDomain());
-      if (source_axis < 0 || source_axis >= std::ssize(source_domain) ||
-          !bindsLogicalSize(source_domain[source_axis]) ||
-          source_domain[source_axis]->getMaybeExpandedExtent() != canonical) {
-        continue;
-      }
-      auto* raw_size = IrBuilder::getItemExpr(
-          IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
-          axis);
-      fusion->assumeEqual(raw_size, canonical);
-      assumed = true;
     }
   }
-  return assumed;
 }
+
+} // namespace
 
 void replaceSymbolicSizes(Fusion* fusion) {
   FUSER_PERF_SCOPE("GpuLower::Lower::replaceSymbolicSizes");
@@ -362,6 +342,7 @@ void replaceSymbolicSizes(Fusion* fusion) {
       fusion->registerExactMapping(first_id, get_maybe_mutated(id));
     }
   }
+  recordInputSizeEqualities(fusion);
 }
 
 } // namespace nvfuser

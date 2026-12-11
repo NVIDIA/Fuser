@@ -1244,9 +1244,9 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
   fusion.addInput(second);
   fusion.addOutput(add(first, second));
 
-  const auto check = [&](PrimDataType index_type, bool checked, bool expected) {
+  const auto check = [&](PrimDataType index_type, bool expected) {
     GpuLower lower(&fusion, {.index_type = index_type});
-    auto* kernel = lower.run(checked);
+    auto* kernel = lower.run();
     FusionGuard kernel_guard(kernel);
     const auto raw_size = [&](size_t input) {
       auto* tv = kernel->inputs().at(input)->as<TensorView>();
@@ -1261,14 +1261,15 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
             [&](Val* axiom) { return axiom->sameAs(equality); }),
         expected);
     EXPECT_EQ(simplifyExpr(equality)->isTrue(), expected);
-    EXPECT_EQ(kernel->requiresExecutorValidation(), expected);
+    EXPECT_FALSE(kernel->requiresExecutorValidation());
   };
 
-  check(PrimDataType::Int, /*checked=*/true, /*expected=*/true);
-  check(PrimDataType::Int, /*checked=*/false, /*expected=*/false);
-  check(PrimDataType::Int32, /*checked=*/true, /*expected=*/false);
+  check(PrimDataType::Int, /*expected=*/true);
+  check(PrimDataType::Int32, /*expected=*/false);
+
   EnableOptionsGuard::getCurOptions().set(EnableOption::HostIrJit);
-  check(PrimDataType::Int, /*checked=*/true, /*expected=*/false);
+  check(PrimDataType::Int, /*expected=*/true);
+  check(PrimDataType::Int32, /*expected=*/false);
 }
 
 TEST_F(ReshapeTest, OutputVolumeUsesNativeIndexWidth) {

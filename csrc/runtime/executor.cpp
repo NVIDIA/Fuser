@@ -247,8 +247,7 @@ void KernelExecutor::compile(
       runtime_id_,
       group_id_,
       lowering_hooks_,
-      post_lowering_hooks_,
-      /*executor_validation=*/true);
+      post_lowering_hooks_);
 
   // TODO: pass block_size here;
   std::optional<int64_t> dynamic_smem = std::nullopt;
