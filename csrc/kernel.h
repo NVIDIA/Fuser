@@ -258,7 +258,7 @@ class NVF_API Kernel final : public Fusion {
     index_type_ = new_index_type;
   }
 
-  // The kernel relies on input or launch predicates checked by KernelExecutor.
+  // The kernel relies on the input bindings checked by KernelExecutor.
   void requireExecutorValidation() {
     requires_executor_validation_ = true;
   }

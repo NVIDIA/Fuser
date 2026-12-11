@@ -25,10 +25,11 @@ std::vector<Val*> getMaterializedOutputShape(kir::Kernel* kernel, Val* output) {
     };
     return getLastDimAdjustment(tv->dtype()).isTrivial() &&
         std::ranges::none_of(tv->getLogicalDomain(), is_sharded_id) &&
-        std::ranges::none_of(tv->getLoopDomain(), is_sharded_id);
+        std::ranges::none_of(tv->getLoopDomain(), is_sharded_id) &&
+        std::ranges::none_of(tv->getMaybeAllocationDomain(), is_sharded_id);
   };
   auto* tv = dynamic_cast<TensorView*>(output);
-  if (tv == nullptr || tv->isFusionInput() || tv->hasAllocation() ||
+  if (tv == nullptr || tv->isFusionInput() ||
       kernel->getOutputAlias(tv).type != AllocationType::New ||
       !has_plain_sizes(tv)) {
     return {};
@@ -36,8 +37,8 @@ std::vector<Val*> getMaterializedOutputShape(kir::Kernel* kernel, Val* output) {
 
   // replaceSymbolicSizes substitutes the same scalar for exact-mapped
   // extents. Keep each logical axis separately, including repeated extents.
-  // The allocator uses this same domain for outputs without an allocation
-  // domain. Restrict the witness to extents available from the kernel inputs.
+  // The bound describes the logical shape for any allocation layout. Use
+  // extents available from the kernel inputs.
   std::vector<Val*> shape;
   shape.reserve(tv->getLogicalDomain().size());
   for (auto* id : tv->getLogicalDomain()) {

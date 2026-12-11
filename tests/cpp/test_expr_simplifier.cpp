@@ -1444,7 +1444,11 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
   auto* second = makeContigTensor(1);
   fusion.addInput(first);
   fusion.addInput(second);
-  fusion.addOutput(add(first, second));
+  auto* output = add(first, second);
+  fusion.addOutput(output);
+  auto allocation = output->getLogicalDomain();
+  std::ranges::reverse(allocation);
+  output->setAllocationDomain(allocation, true);
 
   GpuLower lowered(&fusion, {.index_type = PrimDataType::Int});
   auto* kernel = lowered.kernel();

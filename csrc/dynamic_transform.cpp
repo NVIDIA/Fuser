@@ -26,6 +26,7 @@
 
 #include <functional>
 #include <optional>
+#include <unordered_map>
 
 namespace nvfuser {
 
@@ -325,8 +326,10 @@ DynamicTransformConcretizationInfo::DynamicTransformConcretizationInfo(
 
 namespace {
 
-using NonEmptyInputs = std::unordered_set<const TensorView*>;
-constexpr auto nonempty_inputs_key = "concretized_nonempty_inputs";
+using PositiveInputExtents =
+    std::unordered_map<const TensorView*, std::vector<bool>>;
+constexpr auto positive_input_extents_key =
+    "concretized_positive_input_extents";
 
 bool hasDirectTensorShape(const TensorView* input) {
   return input->isFusionInput() && !input->hasDeviceMesh() &&
@@ -348,12 +351,29 @@ bool isPositiveLiteral(const Val* size) {
       !isUnsignedIntegralType(size->dtype()) && size->value().as<int64_t>() > 0;
 }
 
+const std::vector<bool>* concretizedPositiveInputExtents(
+    const TensorView* input) {
+  auto* fusion = input->container();
+  if (!fusion->hasManaged(positive_input_extents_key)) {
+    return nullptr;
+  }
+  auto& positive_extents =
+      fusion->getManaged<PositiveInputExtents>(positive_input_extents_key);
+  const auto it = positive_extents.find(input);
+  return it == positive_extents.end() ? nullptr : &it->second;
+}
+
 } // namespace
 
 bool hasConcretizedNonEmptyInputShape(const TensorView* input) {
-  auto* fusion = input->container();
-  return fusion->hasManaged(nonempty_inputs_key) &&
-      fusion->getManaged<NonEmptyInputs>(nonempty_inputs_key).contains(input);
+  const auto* extents = concretizedPositiveInputExtents(input);
+  return extents != nullptr && std::ranges::all_of(*extents, std::identity{});
+}
+
+bool hasConcretizedPositiveInputExtent(const TensorView* input, int64_t axis) {
+  const auto* extents = concretizedPositiveInputExtents(input);
+  return extents != nullptr && axis >= 0 && axis < std::ssize(*extents) &&
+      (*extents)[axis];
 }
 
 void DynamicTransformInitialInfo::recordNonEmptyInputShapes(
@@ -364,7 +384,7 @@ void DynamicTransformInitialInfo::recordNonEmptyInputShapes(
       nonzero_extents.insert(extent);
     }
   }
-  NonEmptyInputs nonempty_inputs;
+  PositiveInputExtents positive_input_extents;
   for (const auto* value : fusion_->inputs()) {
     const auto* input = dynamic_cast<const TensorView*>(value);
     if (input == nullptr || !hasDirectTensorShape(input)) {
@@ -381,14 +401,15 @@ void DynamicTransformInitialInfo::recordNonEmptyInputShapes(
       return !extent->isA<NamedScalar>() &&
           (nonzero_extents.contains(extent) || isPositiveLiteral(extent));
     };
-    if (std::ranges::all_of(
-            input->getLogicalDomain() | TensorDomain::kNoReductions,
-            is_positive)) {
-      nonempty_inputs.insert(input);
+    auto& positive_extents = positive_input_extents[input];
+    for (const auto* id :
+         input->getLogicalDomain() | TensorDomain::kNoReductions) {
+      positive_extents.push_back(is_positive(id));
     }
   }
-  if (!nonempty_inputs.empty()) {
-    fusion_->manage(nonempty_inputs_key, std::move(nonempty_inputs));
+  if (!positive_input_extents.empty()) {
+    fusion_->manage(
+        positive_input_extents_key, std::move(positive_input_extents));
   }
 }
 

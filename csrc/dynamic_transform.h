@@ -29,6 +29,9 @@ class DynamicTransformInitialInfoBuilder;
 //! True when the dynamic runtime's concretization key excludes empty axes.
 bool hasConcretizedNonEmptyInputShape(const TensorView* input);
 
+//! True when this logical input axis has a positive raw size for the key.
+bool hasConcretizedPositiveInputExtent(const TensorView* input, int64_t axis);
+
 //! Initial information derived only from the symbolic Fusion without input
 //! sizes
 class DynamicTransformInitialInfo {
@@ -72,7 +75,7 @@ class DynamicTransformInitialInfo {
     return dynamic_reshaped_tvs_;
   }
 
-  //! Record inputs whose actual logical axes are nonempty for this key.
+  //! Record positive logical axes of the actual inputs for this key.
   void recordNonEmptyInputShapes(
       const std::vector<int64_t>& empty_extents) const;
 

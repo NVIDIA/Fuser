@@ -2176,7 +2176,11 @@ std::optional<ConstantBound> constantBound(
           upper ? std::numeric_limits<int32_t>::max()
                 : std::numeric_limits<int32_t>::min()};
     } else if (!upper) {
-      result = ConstantBound{0};
+      const auto extent = inputTensorExtent(value);
+      const bool positive = extent &&
+          hasConcretizedPositiveInputExtent(extent->tensor, extent->axis);
+      result = ConstantBound{
+          .value = positive ? 1 : 0, .uses_input_shape = positive};
     } else if (dtype == DataType::Int || dtype == DataType::Index) {
       const auto max = std::numeric_limits<int64_t>::max();
       const auto limit = inputExtentUpperBound(value).value_or(max);
@@ -2579,7 +2583,8 @@ Val* boundedProductOperand(Val* factor) {
 bool isProductBoundedByNonnegativeProduct(
     std::span<Val* const> factors,
     std::span<Val* const> reference_factors,
-    const Context& context) {
+    const Context& context,
+    bool& uses_input_shape) {
   if (factors.size() > reference_factors.size()) {
     return false;
   }
@@ -2608,6 +2613,7 @@ bool isProductBoundedByNonnegativeProduct(
     if (!lower || lower->value < required) {
       return false;
     }
+    uses_input_shape |= required > 0 && lower->uses_input_shape;
   }
   return true;
 }
@@ -2630,8 +2636,12 @@ bool isProductBoundedByAxiom(
     }
     std::vector<Val*> reference_factors;
     collectProductFactors(product, reference_factors);
+    bool uses_input_shape = false;
     if (isProductBoundedByNonnegativeProduct(
-            factors, reference_factors, context)) {
+            factors, reference_factors, context, uses_input_shape)) {
+      if (uses_input_shape) {
+        factors.front()->kernel()->requireExecutorValidation();
+      }
       return true;
     }
   }
@@ -2640,7 +2650,8 @@ bool isProductBoundedByAxiom(
 
 // Identify a single executor input whose distinct axes supply the factors.
 std::pair<TensorView*, std::vector<Val*>> getInputShape(
-    std::span<Val* const> factors) {
+    std::span<Val* const> factors,
+    const Context& context) {
   TensorView* tensor = nullptr;
   Val* logical_sizes = nullptr;
   std::vector<Val*> shape;
@@ -2648,8 +2659,22 @@ std::pair<TensorView*, std::vector<Val*>> getInputShape(
     while (auto* input = boundedProductOperand(operand)) {
       operand = input;
     }
-    const auto extent = inputTensorExtent(operand);
-    if (!extent || (tensor != nullptr && tensor != extent->tensor)) {
+    auto extent = inputTensorExtent(operand);
+    if (tensor != nullptr && (!extent || extent->tensor != tensor)) {
+      extent.reset();
+      if (const auto* equivalents = context.equivalentValues(operand)) {
+        for (auto* equivalent : *equivalents) {
+          auto alias = inputTensorExtent(equivalent);
+          if (alias && alias->tensor == tensor &&
+              shape[alias->axis] == nullptr) {
+            extent = alias;
+            operand = equivalent;
+            break;
+          }
+        }
+      }
+    }
+    if (!extent) {
       return {};
     }
     if (tensor == nullptr) {
@@ -2674,10 +2699,12 @@ std::pair<TensorView*, std::vector<Val*>> getInputShape(
 bool isProductBoundedByInputShapeVolume(
     std::span<Val* const> factors,
     const Context& context) {
-  const auto [tensor, shape] = getInputShape(factors);
+  const auto [tensor, shape] = getInputShape(factors, context);
+  bool uses_input_shape = false;
   if (tensor == nullptr ||
       (!hasConcretizedNonEmptyInputShape(tensor) &&
-       !isProductBoundedByNonnegativeProduct(factors, shape, context))) {
+       !isProductBoundedByNonnegativeProduct(
+           factors, shape, context, uses_input_shape))) {
     return false;
   }
   factors.front()->kernel()->requireExecutorValidation();
@@ -3260,6 +3287,9 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
     if (!threshold_lower || threshold_lower->value <= 0 ||
         !prove::isPredicateProductInRange(rhs, denominator, dtype, context)) {
       return value;
+    }
+    if (threshold_lower->uses_input_shape) {
+      value->kernel()->requireExecutorValidation();
     }
     // For integer D > 0, trunc(i / d) < D iff the real quotient is < D.
     // The sign of d determines the direction of the comparison.
