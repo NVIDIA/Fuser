@@ -1679,6 +1679,9 @@ bool isPositive(Val* value, const Context& context) {
 }
 
 bool isNonNegative(Val* value, const Context& context) {
+  if (ir_utils::isTensorSize(value)) {
+    return true;
+  }
   auto zero = IrBuilder::create<Val>(0L, value->getDataType());
   return greaterEqual(value, zero, context);
 }
