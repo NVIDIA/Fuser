@@ -1678,13 +1678,12 @@ bool isPositive(Val* value, const Context& context) {
   return greaterThan(value, zero, context);
 }
 
-bool isNonNegative(Val* value, const Context& context) {
-  if (ir_utils::isTensorSize(value)) {
-    return true;
-  }
-  auto zero = IrBuilder::create<Val>(0L, value->getDataType());
-  return greaterEqual(value, zero, context);
-}
+enum class SignDomain { Logical, Emitted };
+
+bool isNonNegative(
+    Val* value,
+    const Context& context,
+    SignDomain domain = SignDomain::Logical);
 
 bool isNonNegativeHelper(Val* value, const Context& context) {
   if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
@@ -2304,6 +2303,29 @@ std::optional<int64_t> constantBound(
     }
   }
   return result;
+}
+
+bool isNonNegative(Val* value, const Context& context, SignDomain domain) {
+  const bool emitted = domain == SignDomain::Emitted;
+  const bool packed = emitted && value->container()->isA<kir::Kernel>() &&
+      value->kernel()->indexType() == DataType::Int32 &&
+      hasNarrowTensorMetadata(value);
+  if (!packed) {
+    if (ir_utils::isTensorSize(value)) {
+      return true;
+    }
+    auto* zero = IrBuilder::create<Val>(0L, value->getDataType());
+    if (greaterEqual(value, zero, context)) {
+      return true;
+    }
+  }
+  if (!emitted) {
+    return false;
+  }
+
+  // The emitted sign must account for the narrowing of tensor metadata.
+  const auto lower = constantBound(value, /*upper=*/false, context);
+  return lower && *lower >= 0;
 }
 
 // A product over two integer intervals reaches its extrema at their endpoints.
@@ -3195,14 +3217,6 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
     // |D|. The comparison is true exactly when the packed D is positive.
     return isPackedInt32Nonnegative(rhs);
   }
-  const auto proven_nonnegative = [&](Val* operand, bool packed) {
-    // Logical shape axioms do not describe the actual packed sign.
-    if (!packed && prove::isNonNegative(operand, context)) {
-      return true;
-    }
-    const auto lower = prove::constantBound(operand, false, context);
-    return lower && *lower >= 0;
-  };
   if (packed_denominator && context.preserveError()) {
     const auto lower = prove::constantBound(denominator, false, context);
     if (!lower || *lower <= 0) {
@@ -3217,8 +3231,8 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
       hasPreservedProductGrouping(denominator, products) ||
       isFlattenedAdd(rhs) || isFlattenedAdd(denominator);
   const bool nonnegative_denominator =
-      proven_nonnegative(denominator, packed_denominator);
-  if (!proven_nonnegative(numerator, packed_numerator) ||
+      prove::isNonNegative(denominator, context, prove::SignDomain::Emitted);
+  if (!prove::isNonNegative(numerator, context, prove::SignDomain::Emitted) ||
       !nonnegative_denominator) {
     const auto is_unflattened_group = [](Val* operand) {
       const auto* binary = dynamic_cast<BinaryOp*>(operand->definition());
@@ -3269,8 +3283,7 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   if (!rhs->isOne() && !denominator->isOne() &&
       (grouped ||
        !prove::isPredicateProductInRange(rhs, denominator, dtype, context))) {
-    if (proven_nonnegative(
-            rhs, packed_index && prove::hasNarrowTensorMetadata(rhs))) {
+    if (prove::isNonNegative(rhs, context, prove::SignDomain::Emitted)) {
       // The original remainder already evaluates this exact product.
       new_rhs = matchingRemainderProduct(numerator, rhs, denominator, context);
     }
