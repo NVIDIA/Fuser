@@ -351,32 +351,21 @@ bool isPositiveLiteral(const Val* size) {
       !isUnsignedIntegralType(size->dtype()) && size->value().as<int64_t>() > 0;
 }
 
-const std::vector<bool>* concretizedPositiveInputExtents(
-    const TensorView* input) {
-  auto* fusion = input->container();
-  if (!fusion->hasManaged(positive_input_extents_key)) {
-    return nullptr;
-  }
-  auto& positive_extents =
-      fusion->getManaged<PositiveInputExtents>(positive_input_extents_key);
-  const auto it = positive_extents.find(input);
-  return it == positive_extents.end() ? nullptr : &it->second;
-}
-
 } // namespace
 
-bool hasConcretizedNonEmptyInputShape(const TensorView* input) {
-  const auto* extents = concretizedPositiveInputExtents(input);
-  return extents != nullptr && std::ranges::all_of(*extents, std::identity{});
-}
-
 bool hasConcretizedPositiveInputExtent(const TensorView* input, int64_t axis) {
-  const auto* extents = concretizedPositiveInputExtents(input);
-  return extents != nullptr && axis >= 0 && axis < std::ssize(*extents) &&
-      (*extents)[axis];
+  auto* fusion = input->container();
+  if (axis < 0 || !fusion->hasManaged(positive_input_extents_key)) {
+    return false;
+  }
+  const auto& extents =
+      fusion->getManaged<PositiveInputExtents>(positive_input_extents_key);
+  const auto it = extents.find(input);
+  return it != extents.end() && axis < std::ssize(it->second) &&
+      it->second[axis];
 }
 
-void DynamicTransformInitialInfo::recordNonEmptyInputShapes(
+void DynamicTransformInitialInfo::recordPositiveInputExtents(
     const std::vector<int64_t>& empty_extents) const {
   std::unordered_set<const Val*> nonzero_extents;
   for (const auto& [index, extent] : enumerate(maybe_zero_extents_)) {

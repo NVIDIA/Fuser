@@ -2702,9 +2702,8 @@ bool isProductBoundedByInputShapeVolume(
   const auto [tensor, shape] = getInputShape(factors, context);
   bool uses_input_shape = false;
   if (tensor == nullptr ||
-      (!hasConcretizedNonEmptyInputShape(tensor) &&
-       !isProductBoundedByNonnegativeProduct(
-           factors, shape, context, uses_input_shape))) {
+      !isProductBoundedByNonnegativeProduct(
+          factors, shape, context, uses_input_shape)) {
     return false;
   }
   factors.front()->kernel()->requireExecutorValidation();

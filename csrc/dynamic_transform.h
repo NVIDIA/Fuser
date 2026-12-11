@@ -26,9 +26,6 @@ namespace nvfuser {
 class Fusion;
 class DynamicTransformInitialInfoBuilder;
 
-//! True when the dynamic runtime's concretization key excludes empty axes.
-bool hasConcretizedNonEmptyInputShape(const TensorView* input);
-
 //! True when this logical input axis has a positive raw size for the key.
 bool hasConcretizedPositiveInputExtent(const TensorView* input, int64_t axis);
 
@@ -76,7 +73,7 @@ class DynamicTransformInitialInfo {
   }
 
   //! Record positive logical axes of the actual inputs for this key.
-  void recordNonEmptyInputShapes(
+  void recordPositiveInputExtents(
       const std::vector<int64_t>& empty_extents) const;
 
   //! Return a vector of outputs of Resize expressions that have symbolic output
