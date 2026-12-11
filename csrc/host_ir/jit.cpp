@@ -660,17 +660,14 @@ class HostIrCompileDispatcher : public OptInDispatch {
   }
 
   void handle(hir::LaunchKernel* launch_kernel) final {
-    const auto* kernel = launch_kernel->compiledKernel()->kernel();
-    NVF_CHECK(
-        !kernel->requiresExecutorValidation(),
-        "Kernels that require shape validation must be lowered with HostIrJit "
-        "enabled before direct launch");
     llvm::Module* module = builder().GetInsertBlock()->getParent()->getParent();
     llvm::LLVMContext& context = builder().getContext();
     auto* void_ptr_type = getInt8PtrType(context);
     auto* void_array_ptr_type = getInt8PtrDynamicArrayType(context);
 
-    const auto index_type = kernel->indexType();
+    // Get index type from CompiledKernel
+    PrimDataType index_type =
+        launch_kernel->compiledKernel()->kernel()->indexType();
 
     // Pack each input/output argument using LLVM IR
     llvm::SmallVector<llvm::Value*, 16> packed_buffers;

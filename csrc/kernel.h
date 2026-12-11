@@ -258,15 +258,6 @@ class NVF_API Kernel final : public Fusion {
     index_type_ = new_index_type;
   }
 
-  // The kernel relies on the input bindings checked by KernelExecutor.
-  void requireExecutorValidation() {
-    requires_executor_validation_ = true;
-  }
-
-  bool requiresExecutorValidation() const {
-    return requires_executor_validation_;
-  }
-
   //! Checks if parallel type is padded
   bool isParallelTypePadded(ParallelType ptype) const {
     return ptype == ParallelType::TIDx &&
@@ -310,7 +301,6 @@ class NVF_API Kernel final : public Fusion {
   // Is this kernel being compiled with int32 or int64 indexing. This
   // information is required to resolve DataType::Index
   PrimDataType index_type_ = PrimDataType::Int;
-  bool requires_executor_validation_ = false;
 
   PaddedParallelDimensions padded_parallel_dimensions_;
 

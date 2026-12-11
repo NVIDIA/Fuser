@@ -13,7 +13,6 @@
 #include <ir/iostream.h>
 #include <ir/utils.h>
 #include <logical_domain_map.h>
-#include <multidevice/utils.h>
 #include <ops/alias.h>
 #include <ops/arith.h>
 #include <ops/utils.h>
@@ -26,7 +25,6 @@
 
 #include <functional>
 #include <optional>
-#include <unordered_map>
 
 namespace nvfuser {
 
@@ -321,84 +319,6 @@ DynamicTransformConcretizationInfo::DynamicTransformConcretizationInfo(
     if (ext_opt == 0) {
       empty_extents_.push_back(i);
     }
-  }
-}
-
-namespace {
-
-using PositiveInputExtents =
-    std::unordered_map<const TensorView*, std::vector<bool>>;
-constexpr auto positive_input_extents_key =
-    "concretized_positive_input_extents";
-
-bool hasDirectTensorShape(const TensorView* input) {
-  return input->isFusionInput() && !input->hasDeviceMesh() &&
-      !input->isCpuScalar() && !isSharded(input) &&
-      getShardedIterDomain(
-          input, ParallelType::Stream, DomainType::kAllocation) == nullptr &&
-      getLastDimAdjustment(input->dtype()).isTrivial();
-}
-
-bool isPositiveLiteral(const Val* size) {
-  // A logical extent can hold its constant behind an Index cast.
-  const auto* cast = dynamic_cast<const UnaryOp*>(size->definition());
-  if (cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast &&
-      size->dtype() == DataType::Index &&
-      cast->in()->dtype() == DataType::Int) {
-    size = cast->in();
-  }
-  return size->isConst() && size->isIntegralScalar() &&
-      !isUnsignedIntegralType(size->dtype()) && size->value().as<int64_t>() > 0;
-}
-
-} // namespace
-
-bool hasConcretizedPositiveInputExtent(const TensorView* input, int64_t axis) {
-  auto* fusion = input->container();
-  if (axis < 0 || !fusion->hasManaged(positive_input_extents_key)) {
-    return false;
-  }
-  const auto& extents =
-      fusion->getManaged<PositiveInputExtents>(positive_input_extents_key);
-  const auto it = extents.find(input);
-  return it != extents.end() && axis < std::ssize(it->second) &&
-      it->second[axis];
-}
-
-void DynamicTransformInitialInfo::recordPositiveInputExtents(
-    const std::vector<int64_t>& empty_extents) const {
-  std::unordered_set<const Val*> nonzero_extents;
-  for (const auto& [index, extent] : enumerate(maybe_zero_extents_)) {
-    if (!std::ranges::binary_search(empty_extents, index)) {
-      nonzero_extents.insert(extent);
-    }
-  }
-  PositiveInputExtents positive_input_extents;
-  for (const auto* value : fusion_->inputs()) {
-    const auto* input = dynamic_cast<const TensorView*>(value);
-    if (input == nullptr || !hasDirectTensorShape(input)) {
-      continue;
-    }
-    const auto is_positive = [&](const IterDomain* id) {
-      // Binding uses 1 for an unexpanded broadcast even if its raw size is
-      // zero. Only record axes that bind the actual logical size.
-      if (id->isBroadcast() && !id->hasExpandedExtent()) {
-        return false;
-      }
-      auto* extent = id->isBroadcast() ? id->expandedExtent() : id->extent();
-      // Named scalars share evaluator bindings by name.
-      return !extent->isA<NamedScalar>() &&
-          (nonzero_extents.contains(extent) || isPositiveLiteral(extent));
-    };
-    auto& positive_extents = positive_input_extents[input];
-    for (const auto* id :
-         input->getLogicalDomain() | TensorDomain::kNoReductions) {
-      positive_extents.push_back(is_positive(id));
-    }
-  }
-  if (!positive_input_extents.empty()) {
-    fusion_->manage(
-        positive_input_extents_key, std::move(positive_input_extents));
   }
 }
 

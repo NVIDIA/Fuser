@@ -28,7 +28,6 @@
 #include "kernel.h"
 #include "ops/all_ops.h"
 #include "options.h"
-#include "preseg_passes/add_axioms.h"
 #include "tests/cpp/utils.h"
 #include "validator_utils.h"
 
@@ -1478,7 +1477,6 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesOutputShapeVolume) {
       BinaryOpType::Mul);
 
   EXPECT_TRUE(lowered.validations().empty());
-  EXPECT_FALSE(kernel->requiresExecutorValidation());
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsClampedPackedDivisor) {
@@ -1615,43 +1613,39 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenPackedDivisor) {
           ->sameAs(predicate));
 }
 
-TEST(ExprSimplifierCpuTest, SignedPredicateNeedsExplicitPositiveThreshold) {
-  Fusion fusion;
-  FusionGuard fusion_guard(&fusion);
-  auto* input = makeContigTensor(1);
-  fusion.addInput(input);
-  fusion.addOutput(sin(input));
-  OptimizationPass<preseg_passes::AddAxiomsPass>::runPass(&fusion);
+TEST(ExprSimplifierCpuTest, SignedPredicateUsesConcretizedInputSize) {
+  for (const int64_t size : {0L, -1L}) {
+    Fusion fusion;
+    FusionGuard fusion_guard(&fusion);
+    auto* input = makeContigConcreteTensor({size});
+    fusion.addInput(input);
+    fusion.addOutput(sin(input));
 
-  kir::Kernel kernel(&fusion, PrimDataType::Int);
-  FusionGuard kernel_guard(&kernel);
-  replaceSymbolicSizes(&kernel);
-  auto* tensor = kernel.inputs().front()->as<TensorView>();
-  auto* extent = tensor->getLogicalDomain().front()->extent();
-  ASSERT_TRUE(ir_utils::isTensorSize(extent));
-  ASSERT_TRUE(std::ranges::any_of(kernel.axioms(), [&](Val* axiom) {
-    auto* comparison = dynamic_cast<BinaryOp*>(axiom->definition());
-    return comparison != nullptr &&
-        comparison->getBinaryOpType() == BinaryOpType::GT &&
-        comparison->lhs()->sameAs(extent) && comparison->rhs()->isZero();
-  }));
-  auto* numerator = IrBuilder::create<Val>(DataType::Index);
-  auto* divisor = IrBuilder::create<Val>(2L, DataType::Index);
-  auto* cap = IrBuilder::create<Val>(100L, DataType::Index);
-  auto* threshold = IrBuilder::minExpr(extent, cap);
-  auto* original =
-      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
+    kir::Kernel kernel(&fusion, PrimDataType::Int);
+    FusionGuard kernel_guard(&kernel);
+    replaceSymbolicSizes(&kernel);
+    auto* tensor = kernel.inputs().front()->as<TensorView>();
+    auto* extent = tensor->getLogicalDomain().front()->extent();
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    auto* divisor = IrBuilder::create<Val>(2L, DataType::Index);
+    auto* cap = IrBuilder::create<Val>(100L, DataType::Index);
+    auto* threshold = IrBuilder::minExpr(extent, cap);
+    auto* original =
+        IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
+    auto* simplified = simplifyExpr(original);
 
-  ExpressionEvaluator evaluator;
-  evaluator.bind(numerator, int64_t{-1});
-  evaluator.bind(tensor, at::empty({0}, at::TensorOptions().device(at::kMeta)));
-  EXPECT_FALSE(evaluator.evaluate(original).as<bool>());
-  EXPECT_FALSE(evaluator.evaluate(simplifyExpr(original)).as<bool>());
-
-  auto* positive = IrBuilder::gtExpr(extent, kernel.zeroVal());
-  auto* simplified = simplifyExpr(original, {}, {positive});
-  EXPECT_TRUE(
-      simplified->definition()->as<BinaryOp>()->lhs()->sameAs(numerator));
+    if (size == 0) {
+      ASSERT_TRUE(extent->isZeroInt());
+      ExpressionEvaluator evaluator;
+      evaluator.bind(numerator, int64_t{-1});
+      EXPECT_FALSE(evaluator.evaluate(simplified).as<bool>());
+    } else {
+      ASSERT_TRUE(ir_utils::isTensorSize(extent));
+      ASSERT_TRUE(simplified->definition()->isA<BinaryOp>());
+      EXPECT_TRUE(
+          simplified->definition()->as<BinaryOp>()->lhs()->sameAs(numerator));
+    }
+  }
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsNarrowedNegativeThreshold) {
@@ -1886,35 +1880,31 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsUnprovenNarrowInputVolume) {
 }
 
 TEST(ExprSimplifierCpuTest, InputShapeVolumeNeedsPositiveOmittedAxis) {
-  Fusion fusion;
-  FusionGuard fusion_guard(&fusion);
-  auto* input = makeContigTensor(3);
-  fusion.addInput(input);
-  fusion.addOutput(sin(input));
-  OptimizationPass<preseg_passes::AddAxiomsPass>::runPass(&fusion);
+  for (const int64_t batch : {0L, 1L, -1L}) {
+    Fusion fusion;
+    FusionGuard fusion_guard(&fusion);
+    auto* input = makeContigConcreteTensor({batch, -1, -1});
+    fusion.addInput(input);
 
-  kir::Kernel kernel(&fusion, PrimDataType::Int);
-  FusionGuard kernel_guard(&kernel);
-  replaceSymbolicSizes(&kernel);
-  const auto& shape =
-      kernel.inputs().front()->as<TensorView>()->getLogicalDomain();
-  auto* batch = shape[0]->extent();
-  auto* rows = shape[1]->extent();
-  auto* columns = shape[2]->extent();
-  auto* index = IrBuilder::create<Val>(DataType::Index);
-  auto* zero = kernel.zeroVal();
-  auto* predicate = IrBuilder::ltExpr(IrBuilder::divExpr(index, columns), rows);
-  std::vector<Val*> assumptions = {
-      IrBuilder::geExpr(index, zero),
-      IrBuilder::gtExpr(rows, zero),
-      IrBuilder::gtExpr(columns, zero)};
-
-  // On a shape [0, rows, columns], numel does not bound rows * columns.
-  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
-  assumptions.push_back(IrBuilder::gtExpr(batch, zero));
-  auto* simplified = simplifyExpr(predicate, {}, assumptions);
-  EXPECT_TRUE(simplified->sameAs(
-      IrBuilder::ltExpr(index, IrBuilder::mulExpr(rows, columns))));
+    kir::Kernel kernel(&fusion, PrimDataType::Int);
+    FusionGuard kernel_guard(&kernel);
+    replaceSymbolicSizes(&kernel);
+    const auto& shape =
+        kernel.inputs().front()->as<TensorView>()->getLogicalDomain();
+    auto* rows = shape[1]->extent();
+    auto* columns = shape[2]->extent();
+    auto* index = IrBuilder::create<Val>(DataType::Index);
+    auto* predicate =
+        IrBuilder::ltExpr(IrBuilder::divExpr(index, columns), rows);
+    const std::vector<Val*> assumptions = {
+        IrBuilder::geExpr(index, kernel.zeroVal())};
+    // An omitted zero or unexpanded broadcast axis can have raw size zero.
+    // In either case, numel gives no bound on rows * columns.
+    auto* expected = batch == -1
+        ? IrBuilder::ltExpr(index, IrBuilder::mulExpr(rows, columns))
+        : predicate;
+    EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(expected));
+  }
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
@@ -1928,7 +1918,6 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
   auto* rows = IrBuilder::getItemExpr(sizes, PolymorphicValue(0L));
   auto* columns = IrBuilder::getItemExpr(sizes, 1L);
   auto* depth = IrBuilder::getItemExpr(sizes, 2L);
-  auto* batch = IrBuilder::getItemExpr(sizes, 3L);
   auto* tile = IrBuilder::create<Val>(32L, DataType::Index);
   auto* index = IrBuilder::create<Val>(DataType::Index);
   auto* threshold =
@@ -1943,8 +1932,6 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
     assumptions.push_back(IrBuilder::gtExpr(extent, kernel.zeroVal()));
   }
   auto* predicate = make_predicate(depth);
-  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
-  assumptions.push_back(IrBuilder::gtExpr(batch, kernel.zeroVal()));
   auto* simplified = simplifyExpr(predicate, {}, assumptions);
   auto* comparison = dynamic_cast<BinaryOp*>(simplified->definition());
   ASSERT_NE(comparison, nullptr);

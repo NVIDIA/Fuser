@@ -10,7 +10,6 @@
 #include <debug.h>
 #include <device_lower/pass/magic_zero.h>
 #include <disjoint_set.h>
-#include <dynamic_transform.h>
 #include <ir/all_nodes.h>
 #include <ir/builder.h>
 #include <ir/cloner.h>
@@ -2079,6 +2078,7 @@ struct InputTensorExtent {
   TensorView* tensor;
   Val* sizes;
   int64_t axis;
+  const IterDomain* domain;
 };
 
 // Recognize only the logical sizes supplied by the executor for an input
@@ -2110,13 +2110,15 @@ std::optional<InputTensorExtent> inputTensorExtent(Val* value) {
     return std::nullopt;
   }
   const auto axis = item->index()->evaluate().as<int64_t>();
-  if (axis < 0 ||
-      axis >=
-          std::ssize(TensorDomain::noReductions(tensor->getLogicalDomain()))) {
+  const auto logical = TensorDomain::noReductions(tensor->getLogicalDomain());
+  if (axis < 0 || axis >= std::ssize(logical)) {
     return std::nullopt;
   }
   return InputTensorExtent{
-      .tensor = tensor, .sizes = item->array(), .axis = axis};
+      .tensor = tensor,
+      .sizes = item->array(),
+      .axis = axis,
+      .domain = logical.at(axis)};
 }
 
 // Input binding checks constant non-broadcast extents. Their product bounds
@@ -2146,45 +2148,45 @@ std::optional<int64_t> inputExtentUpperBound(Val* value) {
   return max / other_extents;
 }
 
-struct ConstantBound {
-  int64_t value;
-  bool uses_input_shape = false;
-};
-
 struct ConstantBoundOptions {
   bool use_equivalent_bounds = true;
   bool use_inherited_ordering = true;
 };
 
-// Find an inclusive bound and record whether proving it used input shape
-// facts that require executor validation.
-std::optional<ConstantBound> constantBound(
+// Find an inclusive bound in the value's arithmetic width.
+std::optional<int64_t> constantBound(
     Val* value,
     bool upper,
     const Context& context,
     ConstantBoundOptions options = {}) {
   if (auto* literal = context.equalConstant(value); literal->isConst()) {
-    return ConstantBound{literal->value().as<int64_t>()};
+    return literal->value().as<int64_t>();
   }
-  std::optional<ConstantBound> result;
+  std::optional<int64_t> result;
   if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
     const auto dtype = resolveIndexDtype(value->dtype(), value->container());
     if (dtype == DataType::Int32) {
       // The executor packs metadata as signed int32_t. A shape or stride
       // that exceeds this type's range can be narrowed to a negative value.
-      result = ConstantBound{
-          upper ? std::numeric_limits<int32_t>::max()
-                : std::numeric_limits<int32_t>::min()};
+      result = upper ? std::numeric_limits<int32_t>::max()
+                     : std::numeric_limits<int32_t>::min();
     } else if (!upper) {
+      result = 0;
       const auto extent = inputTensorExtent(value);
-      const bool positive = extent &&
-          hasConcretizedPositiveInputExtent(extent->tensor, extent->axis);
-      result = ConstantBound{
-          .value = positive ? 1 : 0, .uses_input_shape = positive};
+      // Zero logical extents are constants by the time we lower. An
+      // unexpanded broadcast uses extent 1 even when its raw size is zero.
+      if (extent && !extent->tensor->hasDeviceMesh() &&
+          !extent->domain->isStride() &&
+          (!extent->domain->isBroadcast() ||
+           extent->domain->hasExpandedExtent())) {
+        auto* size = extent->domain->getMaybeExpandedExtent();
+        if (!size->isA<NamedScalar>() && !size->isZeroInt()) {
+          result = 1;
+        }
+      }
     } else if (dtype == DataType::Int || dtype == DataType::Index) {
-      const auto max = std::numeric_limits<int64_t>::max();
-      const auto limit = inputExtentUpperBound(value).value_or(max);
-      result = ConstantBound{.value = limit, .uses_input_shape = limit < max};
+      result = inputExtentUpperBound(value).value_or(
+          std::numeric_limits<int64_t>::max());
     }
   } else if (auto* extremum = dynamic_cast<FOp*>(value->definition());
              extremum != nullptr &&
@@ -2209,18 +2211,7 @@ std::optional<ConstantBound> constantBound(
         result = bound;
         continue;
       }
-      const bool uses_input_shape =
-          result->uses_input_shape || bound->uses_input_shape;
-      const bool tighter =
-          is_min ? bound->value < result->value : bound->value > result->value;
-      const bool same_without_shape =
-          bound->value == result->value && !bound->uses_input_shape;
-      if (tighter || same_without_shape) {
-        result = bound;
-      }
-      if (needs_all_bounds) {
-        result->uses_input_shape = uses_input_shape;
-      }
+      result = is_min ? std::min(*result, *bound) : std::max(*result, *bound);
     }
   } else if (auto* unary = dynamic_cast<UnaryOp*>(value->definition());
              unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
@@ -2243,10 +2234,10 @@ std::optional<ConstantBound> constantBound(
       if (result) {
         // Division by a positive constant is monotone. The mathematical
         // ceiling is the truncated quotient plus one for a positive remainder.
-        const auto limit = result->value;
-        result->value = limit / divisor;
+        const auto limit = *result;
+        *result = limit / divisor;
         if (op == BinaryOpType::CeilDiv && limit % divisor > 0) {
-          ++result->value;
+          ++*result;
         }
       }
     }
@@ -2274,9 +2265,8 @@ std::optional<ConstantBound> constantBound(
         }
         limit += upper ? -1 : 1;
       }
-      if (!result || (upper ? limit < result->value : limit > result->value) ||
-          (limit == result->value && result->uses_input_shape)) {
-        result = ConstantBound{limit};
+      if (!result || (upper ? limit < *result : limit > *result)) {
+        result = limit;
       }
     }
   };
@@ -2304,10 +2294,7 @@ std::optional<ConstantBound> constantBound(
             {.use_equivalent_bounds = false,
              .use_inherited_ordering = options.use_inherited_ordering});
         if (bound &&
-            (!result ||
-             (upper ? bound->value < result->value
-                    : bound->value > result->value) ||
-             (bound->value == result->value && !bound->uses_input_shape))) {
+            (!result || (upper ? *bound < *result : *bound > *result))) {
           result = bound;
         }
       }
@@ -2326,19 +2313,16 @@ bool isPredicateProductInRange(
   const auto lhs_upper = constantBound(lhs, true, context);
   const auto rhs_lower = constantBound(rhs, false, context);
   const auto rhs_upper = constantBound(rhs, true, context);
-  if (!lhs_lower || !lhs_upper || lhs_upper->value < lhs_lower->value ||
-      !rhs_lower || !rhs_upper || rhs_upper->value < rhs_lower->value) {
+  if (!lhs_lower || !lhs_upper || *lhs_upper < *lhs_lower || !rhs_lower ||
+      !rhs_upper || *rhs_upper < *rhs_lower) {
     return false;
   }
 
   for (const auto& rhs_bound : {rhs_lower, rhs_upper}) {
-    auto* multiplier = IrBuilder::create<Val>(rhs_bound->value);
+    auto* multiplier = IrBuilder::create<Val>(*rhs_bound);
     for (const auto& lhs_bound : {lhs_lower, lhs_upper}) {
       if (!isProductInRange(
-              IrBuilder::create<Val>(lhs_bound->value),
-              multiplier,
-              dtype,
-              context)) {
+              IrBuilder::create<Val>(*lhs_bound), multiplier, dtype, context)) {
         return false;
       }
     }
@@ -2346,13 +2330,8 @@ bool isPredicateProductInRange(
   // Folding the signed 32-bit minimum would emit a wider integer token.
   if ((dtype == DataType::Int32 || dtype == DataType::Index) &&
       lhs->isConst() && rhs->isConst() &&
-      lhs_lower->value * rhs_lower->value ==
-          std::numeric_limits<int32_t>::min()) {
+      *lhs_lower * *rhs_lower == std::numeric_limits<int32_t>::min()) {
     return false;
-  }
-  if (lhs_lower->uses_input_shape || lhs_upper->uses_input_shape ||
-      rhs_lower->uses_input_shape || rhs_upper->uses_input_shape) {
-    lhs->kernel()->requireExecutorValidation();
   }
   return true;
 }
@@ -2366,22 +2345,17 @@ bool arePartialProductsInRange(
   const int64_t max = dtype == DataType::Int
       ? std::numeric_limits<int64_t>::max()
       : std::numeric_limits<int32_t>::max();
-  bool uses_input_shape = false;
   int64_t magnitude_product = 1;
   for (auto* factor : factors) {
     const auto lower = constantBound(factor, false, context);
     const auto upper = constantBound(factor, true, context);
     const auto limit = max / magnitude_product;
-    if (!lower || !upper || upper->value < lower->value ||
-        lower->value < -limit || upper->value > limit) {
+    if (!lower || !upper || *upper < *lower || *lower < -limit ||
+        *upper > limit) {
       return false;
     }
-    uses_input_shape |= lower->uses_input_shape || upper->uses_input_shape;
     // The lower bound fits in [-limit, limit], so its negation is safe.
-    magnitude_product *= std::max({int64_t{1}, -lower->value, upper->value});
-  }
-  if (uses_input_shape) {
-    factors.front()->kernel()->requireExecutorValidation();
+    magnitude_product *= std::max({int64_t{1}, -*lower, *upper});
   }
   return true;
 }
@@ -2583,8 +2557,7 @@ Val* boundedProductOperand(Val* factor) {
 bool isProductBoundedByNonnegativeProduct(
     std::span<Val* const> factors,
     std::span<Val* const> reference_factors,
-    const Context& context,
-    bool& uses_input_shape) {
+    const Context& context) {
   if (factors.size() > reference_factors.size()) {
     return false;
   }
@@ -2610,10 +2583,9 @@ bool isProductBoundedByNonnegativeProduct(
     const auto lower = constantBound(
         reference, /*upper=*/false, context, {.use_inherited_ordering = false});
     const auto required = factors.size() > 2 || !used[index] ? 1 : 0;
-    if (!lower || lower->value < required) {
+    if (!lower || *lower < required) {
       return false;
     }
-    uses_input_shape |= required > 0 && lower->uses_input_shape;
   }
   return true;
 }
@@ -2636,12 +2608,8 @@ bool isProductBoundedByAxiom(
     }
     std::vector<Val*> reference_factors;
     collectProductFactors(product, reference_factors);
-    bool uses_input_shape = false;
     if (isProductBoundedByNonnegativeProduct(
-            factors, reference_factors, context, uses_input_shape)) {
-      if (uses_input_shape) {
-        factors.front()->kernel()->requireExecutorValidation();
-      }
+            factors, reference_factors, context)) {
       return true;
     }
   }
@@ -2700,14 +2668,8 @@ bool isProductBoundedByInputShapeVolume(
     std::span<Val* const> factors,
     const Context& context) {
   const auto [tensor, shape] = getInputShape(factors, context);
-  bool uses_input_shape = false;
-  if (tensor == nullptr ||
-      !isProductBoundedByNonnegativeProduct(
-          factors, shape, context, uses_input_shape)) {
-    return false;
-  }
-  factors.front()->kernel()->requireExecutorValidation();
-  return true;
+  return tensor != nullptr &&
+      isProductBoundedByNonnegativeProduct(factors, shape, context);
 }
 
 } // namespace prove
@@ -3236,11 +3198,11 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
       return true;
     }
     const auto lower = prove::constantBound(operand, false, context);
-    return lower && lower->value >= 0;
+    return lower && *lower >= 0;
   };
   if (packed_denominator && context.preserveError()) {
     const auto lower = prove::constantBound(denominator, false, context);
-    if (!lower || lower->value <= 0) {
+    if (!lower || *lower <= 0) {
       return value;
     }
   } else if (!isValidDenominator(denominator, context)) {
@@ -3283,12 +3245,9 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
         /*upper=*/false,
         context,
         {.use_inherited_ordering = false});
-    if (!threshold_lower || threshold_lower->value <= 0 ||
+    if (!threshold_lower || *threshold_lower <= 0 ||
         !prove::isPredicateProductInRange(rhs, denominator, dtype, context)) {
       return value;
-    }
-    if (threshold_lower->uses_input_shape) {
-      value->kernel()->requireExecutorValidation();
     }
     // For integer D > 0, trunc(i / d) < D iff the real quotient is < D.
     // The sign of d determines the direction of the comparison.

@@ -1261,7 +1261,6 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
             [&](Val* axiom) { return axiom->sameAs(equality); }),
         expected);
     EXPECT_EQ(simplifyExpr(equality)->isTrue(), expected);
-    EXPECT_FALSE(kernel->requiresExecutorValidation());
   };
 
   check(PrimDataType::Int, /*expected=*/true);

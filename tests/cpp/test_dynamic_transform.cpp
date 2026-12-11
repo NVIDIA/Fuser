@@ -1105,20 +1105,10 @@ TEST_F(DynamicTransformTest, DynamicTransformIssue418) {
 
   testValidate(executor_cache.fusion(), outputs, {at0, 32}, __LINE__, __FILE__);
   auto* runtime = executor_cache.getMostRecentKernelRuntime();
-  const auto* input =
-      runtime->fusionSegments()->inputs().front()->as<TensorView>();
-  for (auto axis : arange(at0.dim())) {
-    EXPECT_TRUE(hasConcretizedPositiveInputExtent(input, axis));
-  }
-
   auto empty = at::empty({0, 128, 28, 28}, options);
   auto empty_outputs = executor_cache.runFusionWithInputs({empty, 32});
   auto* empty_runtime = executor_cache.getMostRecentKernelRuntime();
   ASSERT_NE(empty_runtime, runtime);
-  const auto* empty_input =
-      empty_runtime->fusionSegments()->inputs().front()->as<TensorView>();
-  EXPECT_FALSE(hasConcretizedPositiveInputExtent(empty_input, 0));
-  EXPECT_TRUE(hasConcretizedPositiveInputExtent(empty_input, 1));
   EXPECT_EQ(empty_outputs[0].as<at::Tensor>().numel(), 0);
 }
 
