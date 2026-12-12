@@ -479,9 +479,13 @@ class ValReplacementMutator : public OptOutMutator {
       }
     }
     auto more_stmts = StmtSort::getStmtsTo(more, true, true);
-    more_stmts.insert(more_stmts.end(), stmts.begin(), stmts.end());
+    VectorOfUniqueEntries<Statement*> all_stmts(
+        more_stmts.begin(), more_stmts.end());
+    all_stmts.pushBack(stmts.begin(), stmts.end());
 
-    for (auto stmt : more_stmts) {
+    // An axiom and a TensorDomain may share a scalar definition. Mutating
+    // that definition replaces its Expr, so visit each original Expr once.
+    for (auto* stmt : all_stmts.vector()) {
       dispatchMutate(stmt);
     }
 
