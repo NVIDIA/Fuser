@@ -499,14 +499,13 @@ class Context {
          prove::dependsOnNarrowedInput(rhs))) {
       return;
     }
+    // Keep the comparison prover's working representation for operands
+    // outside the signed proof normalizer, including mixed-width expressions
+    // and arithmetic inside opaque operations.
     auto& constraints = strict ? less_than_ : less_equal_;
     constraints.emplace_back(
-        lhs->isIntegralScalar() && !isUnsignedIntegralType(lhs->dtype())
-            ? normalized_lhs
-            : assoc_comm::flatten(lhs),
-        rhs->isIntegralScalar() && !isUnsignedIntegralType(rhs->dtype())
-            ? normalized_rhs
-            : assoc_comm::flatten(rhs));
+        normalized_lhs == lhs ? assoc_comm::flatten(lhs) : normalized_lhs,
+        normalized_rhs == rhs ? assoc_comm::flatten(rhs) : normalized_rhs);
     if (explicit_fact) {
       auto& explicit_constraints =
           strict ? explicit_less_than_ : explicit_less_equal_;
@@ -2571,15 +2570,13 @@ Val* normalizeOperand(Val* value, const Context& context) {
       *op == BinaryOpType::CeilDiv) {
     auto* lhs = context.normalizedOperand(definition->input(0));
     auto* rhs = context.normalizedOperand(definition->input(1));
-    if (lhs->isConst() && rhs->isConst()) {
+    // Keep CeilDiv in the canonical expression so structural matching does
+    // not change how its original signed operands are evaluated.
+    if (*op != BinaryOpType::CeilDiv && lhs->isConst() && rhs->isConst()) {
       const auto n = lhs->value().as<int64_t>();
       const auto d = rhs->value().as<int64_t>();
       if (n >= -max && n <= max && d > 0 && d <= max) {
-        const auto remainder = n % d;
-        if (*op == BinaryOpType::Mod) {
-          return constant(remainder);
-        }
-        return constant(n / d + (*op == BinaryOpType::CeilDiv && remainder > 0));
+        return constant(*op == BinaryOpType::Mod ? n % d : n / d);
       }
     }
     if (lhs == definition->input(0) && rhs == definition->input(1)) {
