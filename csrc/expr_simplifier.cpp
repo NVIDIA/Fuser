@@ -168,7 +168,8 @@ Val* flatten(Val* value);
 
 namespace prove {
 DataType resolveIndexDtype(DataType dtype, const Fusion* fusion);
-bool hasNarrowTensorMetadata(Val* value);
+bool isNarrowedInput(Val* value);
+bool dependsOnNarrowedInput(Val* value);
 bool emitsSignedInteger(Val* value, DataType expected);
 } // namespace prove
 
@@ -226,7 +227,8 @@ class Context {
                            bool explicit_facts) {
       for (const auto& [a, b] : less_than) {
         if (!explicit_facts &&
-            (dependsOnPackedMetadata(a) || dependsOnPackedMetadata(b))) {
+            (prove::dependsOnNarrowedInput(a) ||
+             prove::dependsOnNarrowedInput(b))) {
           continue;
         }
         const auto check_reverse = [&](const auto& comparisons) {
@@ -244,9 +246,10 @@ class Context {
       }
     };
     check(less_than_, less_equal_, false);
-    if (FusionGuard::getCurFusion()->isA<kir::Kernel>() &&
-        FusionGuard::getCurFusion()->as<kir::Kernel>()->indexType() ==
-            DataType::Int32) {
+    if (std::ranges::any_of(explicit_less_than_, [](const auto& ordering) {
+          return prove::dependsOnNarrowedInput(ordering.first) ||
+              prove::dependsOnNarrowedInput(ordering.second);
+        })) {
       check(explicit_less_than_, explicit_less_equal_, true);
     }
   }
@@ -301,7 +304,13 @@ class Context {
     return product_upper_bounds_;
   }
 
-  const std::vector<std::pair<Val*, Val*>>& getBoundAxioms() const {
+  struct OrderedBound {
+    Val* lower;
+    Val* upper;
+    bool strict;
+  };
+
+  const std::vector<OrderedBound>& getBoundAxioms() const {
     return bound_axioms_;
   }
 
@@ -355,12 +364,6 @@ class Context {
   mutable std::vector<std::pair<Val*, Val*>> active_less_equal_;
 
  private:
-  static bool dependsOnPackedMetadata(Val* value) {
-    return value->container()->isA<kir::Kernel>() &&
-        value->kernel()->indexType() == DataType::Int32 &&
-        prove::hasNarrowTensorMetadata(value);
-  }
-
   static bool compatibleEqualityOperands(Val* lhs, Val* rhs) {
     if (lhs->container() != rhs->container() || !lhs->isIntegralScalar() ||
         !rhs->isIntegralScalar() || isUnsignedIntegralType(lhs->dtype()) ||
@@ -414,16 +417,14 @@ class Context {
          !prove::emitsSignedInteger(rhs, dtype))) {
       return;
     }
-    if (dependsOnPackedMetadata(lhs) || dependsOnPackedMetadata(rhs)) {
-      const auto is_packed_size = [](Val* value) {
-        return value->dtype() == DataType::Index && ir_utils::isTensorSize(value);
-      };
-      // Equal logical sizes narrow identically. Keep this class for logical
-      // facts: equality of the already packed values alone is insufficient.
+    if (prove::dependsOnNarrowedInput(lhs) ||
+        prove::dependsOnNarrowedInput(rhs)) {
+      // Equal logical inputs narrow identically. Keep this class for
+      // logical facts: equality of the packed values alone is insufficient.
       if (explicit_fact ||
-          !((is_packed_size(lhs) &&
-             (is_packed_size(rhs) || rhs->isConstInt())) ||
-            (is_packed_size(rhs) && lhs->isConstInt()))) {
+          !((prove::isNarrowedInput(lhs) &&
+             (prove::isNarrowedInput(rhs) || rhs->isConstInt())) ||
+            (prove::isNarrowedInput(rhs) && lhs->isConstInt()))) {
         return;
       }
     }
@@ -475,17 +476,18 @@ class Context {
         return;
       }
     }
-    if (!explicit_fact && !strict && lhs->isIntegralScalar() &&
-        rhs->isIntegralScalar() && !isUnsignedIntegralType(lhs->dtype()) &&
+    if (!explicit_fact && lhs->isIntegralScalar() && rhs->isIntegralScalar() &&
+        !isUnsignedIntegralType(lhs->dtype()) &&
         !isUnsignedIntegralType(rhs->dtype()) &&
-        ((lhs->isOne() && !rhs->isConst()) ||
-         (!lhs->isConst() && rhs->isConstInt()))) {
-      // Shape bounds use inclusive comparisons. Presegmentation's legacy
-      // positivity axioms are strict and can refer to unpacked sizes.
-      bound_axioms_.emplace_back(lhs, rhs);
-      if (dependsOnPackedMetadata(lhs) || dependsOnPackedMetadata(rhs)) {
-        return;
-      }
+        (lhs->isConstInt() != rhs->isConstInt())) {
+      // Keep the original ordering for proving bounds on logical values
+      // before deciding whether those bounds apply to packed inputs.
+      bound_axioms_.push_back({lhs, rhs, strict});
+    }
+    if (!explicit_fact &&
+        (prove::dependsOnNarrowedInput(lhs) ||
+         prove::dependsOnNarrowedInput(rhs))) {
+      return;
     }
     auto& constraints = strict ? less_than_ : less_equal_;
     constraints.emplace_back(
@@ -540,7 +542,7 @@ class Context {
   std::vector<std::pair<Val*, Val*>> raw_less_than_;
   std::vector<std::pair<Val*, Val*>> raw_less_equal_;
   std::vector<ProductUpperBound> product_upper_bounds_;
-  std::vector<std::pair<Val*, Val*>> bound_axioms_;
+  std::vector<OrderedBound> bound_axioms_;
   DisjointSets<Val*> equalities_;
   std::unordered_map<Val*, Val*> equality_normal_forms_;
   std::unordered_map<const VectorOfUniqueEntries<Val*>*, Val*>
@@ -1716,7 +1718,10 @@ bool isNonNegative(
     SignDomain domain = SignDomain::Logical);
 
 bool isNonNegativeHelper(Val* value, const Context& context) {
-  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+  if (dependsOnNarrowedInput(value)) {
+    return isNonNegative(value, context, SignDomain::Emitted);
+  }
+  if (ir_utils::isTensorStride(value)) {
     return true;
   }
   if (auto fop = dynamic_cast<FOp*>(value->definition())) {
@@ -1752,8 +1757,8 @@ bool isNonNegativeHelper(Val* value, const Context& context) {
 }
 
 bool isPositiveHelper(Val* value, const Context& context) {
-  if (ir_utils::isTensorSize(value)) {
-    return true;
+  if (dependsOnNarrowedInput(value)) {
+    return isPositive(value, context, SignDomain::Emitted);
   }
   if (auto fop = dynamic_cast<FOp*>(value->definition())) {
     auto op = fop->getOpType();
@@ -1796,7 +1801,9 @@ bool isNonZero(Val* value, const Context& context) {
   if (value->value().hasValue() && (bool)(value->value() != 0)) {
     return true;
   }
-  if (isPositive(value, context)) {
+  const auto domain =
+      dependsOnNarrowedInput(value) ? SignDomain::Emitted : SignDomain::Logical;
+  if (isPositive(value, context, domain)) {
     return true;
   }
   if (auto fop = toFlattenedMul(value->definition())) {
@@ -1888,7 +1895,8 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
       bop != nullptr && bop->getBinaryOpType() == BinaryOpType::Mod) {
     auto denominator = bop->rhs();
     if (context.areEqual(denominator, y) &&
-        isValidDenominator(denominator, context) && isNonNegative(y, context)) {
+        isValidDenominator(denominator, context) &&
+        isNonNegative(y, context, SignDomain::Emitted)) {
       CACHE_AND_RETURN_LT(true);
     }
   }
@@ -2053,16 +2061,37 @@ DataType resolveIndexDtype(DataType dtype, const Fusion* fusion) {
   return dtype;
 }
 
-bool hasNarrowTensorMetadata(Val* value) {
-  if (!value->isIntegralScalar()) {
+bool isNarrowedInput(Val* value) {
+  return value->container()->isA<kir::Kernel>() &&
+      resolveIndexDtype(value->dtype(), value->container()) ==
+      DataType::Int32 &&
+      (value->isFusionInput() || ir_utils::isTensorSize(value) ||
+       ir_utils::isTensorStride(value));
+}
+
+bool isNarrowingCast(Val* value) {
+  const auto* cast = dynamic_cast<const UnaryOp*>(value->definition());
+  if (cast == nullptr || cast->getUnaryOpType() != UnaryOpType::Cast ||
+      !cast->in()->isIntegralScalar()) {
     return false;
   }
-  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+  const auto from = resolveIndexDtype(cast->in()->dtype(), value->container());
+  const auto to = resolveIndexDtype(value->dtype(), value->container());
+  return isIntegralType(to) &&
+      (isUnsignedIntegralType(from) != isUnsignedIntegralType(to) ||
+       dataTypeSizeBit(from) > dataTypeSizeBit(to));
+}
+
+bool dependsOnNarrowedInput(Val* value) {
+  if (!value->container()->isA<kir::Kernel>() || !value->isScalar()) {
+    return false;
+  }
+  if (isNarrowedInput(value) || isNarrowingCast(value)) {
     return true;
   }
   const auto* definition = value->definition();
   return definition != nullptr &&
-      std::ranges::any_of(definition->inputs(), hasNarrowTensorMetadata);
+      std::ranges::any_of(definition->inputs(), dependsOnNarrowedInput);
 }
 
 // Prove the range of lhs * rhs by dividing the bounds before folding the
@@ -2115,11 +2144,34 @@ std::optional<int64_t> declaredBound(
     Val* value,
     bool upper,
     const Context& context);
-bool packedMetadataIsExact(Val* value, const Context& context);
+bool narrowedInputsAreExact(Val* value, const Context& context);
 std::optional<int64_t> productFactorUpperBound(
     Val* value,
     const Context& context,
     SignDomain domain);
+
+std::optional<BinaryOpType> arithmeticOp(const Expr* definition) {
+  if (auto* binary = dynamic_cast<const BinaryOp*>(definition)) {
+    return binary->getBinaryOpType();
+  }
+  if (auto* flattened = dynamic_cast<const FOp*>(definition)) {
+    return flattened->getOpType();
+  }
+  return std::nullopt;
+}
+
+std::optional<int64_t> inclusiveBound(int64_t value, bool upper, bool strict) {
+  if (!strict) {
+    return value;
+  }
+  if (upper && value > std::numeric_limits<int64_t>::min()) {
+    return value - 1;
+  }
+  if (!upper && value < std::numeric_limits<int64_t>::max()) {
+    return value + 1;
+  }
+  return std::nullopt;
+}
 
 // Find an inclusive bound in the value's arithmetic width.
 std::optional<int64_t> constantBound(
@@ -2131,29 +2183,28 @@ std::optional<int64_t> constantBound(
     return literal->value().as<int64_t>();
   }
   std::optional<int64_t> result;
-  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
-    const auto dtype = resolveIndexDtype(value->dtype(), value->container());
-    if (dtype == DataType::Int32) {
-      // The executor packs metadata as signed int32_t. A shape or stride
-      // that exceeds this type's range can be narrowed to a negative value.
-      result = upper ? std::numeric_limits<int32_t>::max()
-                     : std::numeric_limits<int32_t>::min();
-    } else if (!upper) {
-      result = 0;
-    } else if (dtype == DataType::Int || dtype == DataType::Index) {
-      result = std::numeric_limits<int64_t>::max();
-    }
-  } else if (auto* extremum = dynamic_cast<FOp*>(value->definition());
-             extremum != nullptr &&
-             (extremum->getOpType() == BinaryOpType::Min ||
-              extremum->getOpType() == BinaryOpType::Max) &&
-             (emitsSignedInteger(value, DataType::Int32) ||
-              emitsSignedInteger(value, DataType::Int))) {
-    const bool is_min = extremum->getOpType() == BinaryOpType::Min;
+  const auto* definition = value->definition();
+  const auto op = arithmeticOp(definition);
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  const auto emitted_arithmetic = [&] {
+    return (dtype == DataType::Int32 || dtype == DataType::Int) &&
+        emitsSignedInteger(value, dtype);
+  };
+  if (isNarrowedInput(value)) {
+    // Inputs are packed as signed int32_t even when the supplying logical
+    // value is not representable in that type.
+    result = upper ? std::numeric_limits<int32_t>::max()
+                   : std::numeric_limits<int32_t>::min();
+  } else if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+    result = upper ? std::numeric_limits<int64_t>::max() : 0;
+  } else if (
+      (op == BinaryOpType::Min || op == BinaryOpType::Max) &&
+      emitted_arithmetic()) {
+    const bool is_min = op == BinaryOpType::Min;
     // One upper bound suffices for min and one lower bound for max.
     // In the opposite direction every operand needs a bound.
     const bool needs_all_bounds = is_min != upper;
-    for (auto* input : extremum->inputs()) {
+    for (auto* input : definition->inputs()) {
       const auto bound = constantBound(input, upper, context, options);
       if (!bound) {
         if (needs_all_bounds) {
@@ -2168,19 +2219,44 @@ std::optional<int64_t> constantBound(
       }
       result = is_min ? std::min(*result, *bound) : std::max(*result, *bound);
     }
-  } else if (auto* unary = dynamic_cast<UnaryOp*>(value->definition());
-             unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
-             value->dtype() == DataType::Int &&
-             unary->in()->isIntegralScalar() &&
-             !isUnsignedIntegralType(unary->in()->dtype())) {
+  } else if (op == BinaryOpType::Add && emitted_arithmetic()) {
+    result = 0;
+    for (auto* input : definition->inputs()) {
+      const auto bound = constantBound(input, upper, context, options);
+      if (!bound ||
+          (*bound > 0 &&
+           *result > std::numeric_limits<int64_t>::max() - *bound) ||
+          (*bound < 0 &&
+           *result < std::numeric_limits<int64_t>::min() - *bound)) {
+        result.reset();
+        break;
+      }
+      *result += *bound;
+    }
+  } else if (op == BinaryOpType::Mul && !upper && emitted_arithmetic()) {
+    // A defined product is nonnegative when each factor is nonnegative.
+    // A positive lower bound only needs each factor to be at least one.
+    result = 1;
+    for (auto* input : definition->inputs()) {
+      const auto bound = constantBound(input, false, context, options);
+      if (!bound || *bound < 0) {
+        result.reset();
+        break;
+      }
+      result = std::min(*result, *bound);
+    }
+  } else if (
+      auto* unary = dynamic_cast<UnaryOp*>(value->definition());
+      unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
+      value->dtype() == DataType::Int && unary->in()->isIntegralScalar() &&
+      !isUnsignedIntegralType(unary->in()->dtype())) {
     result = constantBound(unary->in(), upper, context, options);
-  } else if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
-             binary != nullptr && binary->rhs()->isConst() &&
-             binary->rhs()->isIntegralScalar() &&
-             !isUnsignedIntegralType(binary->rhs()->dtype())) {
-    const auto op = binary->getBinaryOpType();
+  } else if (
+      auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+      binary != nullptr && binary->rhs()->isConst() &&
+      binary->rhs()->isIntegralScalar() &&
+      !isUnsignedIntegralType(binary->rhs()->dtype())) {
     const auto divisor = binary->rhs()->value().as<int64_t>();
-    const auto dtype = resolveIndexDtype(value->dtype(), value->container());
     if (divisor > 0 &&
         (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv) &&
         // A mixed-width result can narrow when scalar hoisting stores it.
@@ -2197,11 +2273,9 @@ std::optional<int64_t> constantBound(
       }
     }
   }
-  // Inherited shape axioms may refer to a logical extent before narrowing.
-  // Only the caller's scoped numeric facts constrain packed metadata.
-  const bool packed = value->container()->isA<kir::Kernel>() &&
-      value->kernel()->indexType() == DataType::Int32 &&
-      hasNarrowTensorMetadata(value);
+  // Inherited axioms may refer to inputs before narrowing. Check those
+  // bounds separately after establishing that the operands are representable.
+  const bool packed = dependsOnNarrowedInput(value);
   const auto update = [&](const auto& comparisons, bool strict) {
     for (const auto& [a, b] : comparisons) {
       auto* subject = upper ? a : b;
@@ -2211,16 +2285,9 @@ std::optional<int64_t> constantBound(
           !context.areEqual(subject, value)) {
         continue;
       }
-      auto limit = bound->value().as<int64_t>();
-      if (strict) {
-        const auto extreme = upper ? std::numeric_limits<int64_t>::min()
-                                   : std::numeric_limits<int64_t>::max();
-        if (limit == extreme) {
-          continue;
-        }
-        limit += upper ? -1 : 1;
-      }
-      if (!result || (upper ? limit < *result : limit > *result)) {
+      const auto limit =
+          inclusiveBound(bound->value().as<int64_t>(), upper, strict);
+      if (limit && (!result || (upper ? *limit < *result : *limit > *result))) {
         result = limit;
       }
     }
@@ -2240,7 +2307,7 @@ std::optional<int64_t> constantBound(
     }
   };
   if (auto bound = declaredBound(value, upper, context);
-      bound && packedMetadataIsExact(value, context)) {
+      bound && (!packed || narrowedInputsAreExact(value, context))) {
     improve(bound);
   }
   if (upper && (!result || *result > 0)) {
@@ -2273,7 +2340,7 @@ bool isPositive(Val* value, const Context& context, SignDomain domain) {
         value, /*upper=*/false, context, {.use_inherited_ordering = false});
     return lower && *lower > 0;
   }
-  if (ir_utils::isTensorSize(value)) {
+  if (auto lower = declaredBound(value, false, context); lower && *lower > 0) {
     return true;
   }
   auto* zero = IrBuilder::create<Val>(0L, value->getDataType());
@@ -2282,13 +2349,14 @@ bool isPositive(Val* value, const Context& context, SignDomain domain) {
 
 bool isNonNegative(Val* value, const Context& context, SignDomain domain) {
   const bool emitted = domain == SignDomain::Emitted;
-  const bool packed = emitted && value->container()->isA<kir::Kernel>() &&
-      value->kernel()->indexType() == DataType::Int32 &&
-      hasNarrowTensorMetadata(value);
-  if (!packed) {
-    if (ir_utils::isTensorSize(value)) {
+  if (!emitted) {
+    if (auto lower = declaredBound(value, false, context);
+        lower && *lower >= 0) {
       return true;
     }
+  }
+  const bool packed = emitted && dependsOnNarrowedInput(value);
+  if (!packed) {
     auto* zero = IrBuilder::create<Val>(0L, value->getDataType());
     if (greaterEqual(value, zero, context)) {
       return true;
@@ -2464,14 +2532,15 @@ std::optional<int64_t> declaredBound(
     bool upper,
     const Context& context) {
   std::optional<int64_t> result;
-  for (const auto& [lhs, rhs] : context.getBoundAxioms()) {
+  for (const auto& [lhs, rhs, strict] : context.getBoundAxioms()) {
     auto* subject = upper ? lhs : rhs;
     auto* bound = upper ? rhs : lhs;
     if (!bound->isConstInt() || !sameProductFactor(subject, value, context)) {
       continue;
     }
-    const auto limit = bound->evaluate().as<int64_t>();
-    if (!result || (upper ? limit < *result : limit > *result)) {
+    const auto limit =
+        inclusiveBound(bound->evaluate().as<int64_t>(), upper, strict);
+    if (limit && (!result || (upper ? *limit < *result : *limit > *result))) {
       result = limit;
     }
   }
@@ -2497,10 +2566,7 @@ bool isBoundedByLogicalSum(Val* sum, Val* value, const Context& context) {
     return true;
   }
   const auto* definition = sum->definition();
-  const auto* binary = dynamic_cast<const BinaryOp*>(definition);
-  const auto* flattened = dynamic_cast<const FOp*>(definition);
-  if ((binary == nullptr || binary->getBinaryOpType() != BinaryOpType::Add) &&
-      (flattened == nullptr || flattened->getOpType() != BinaryOpType::Add)) {
+  if (arithmeticOp(definition) != BinaryOpType::Add) {
     return false;
   }
   bool matched = false;
@@ -2523,13 +2589,14 @@ std::optional<int64_t> logicalUpperBound(Val* value, const Context& context) {
     return literal->evaluate().as<int64_t>();
   }
   auto result = productFactorUpperBound(value, context, SignDomain::Logical);
-  for (const auto& [subject, bound] : context.getBoundAxioms()) {
+  for (const auto& [subject, bound, strict] : context.getBoundAxioms()) {
     if (!bound->isConstInt() ||
         !isBoundedByLogicalSum(subject, value, context)) {
       continue;
     }
-    const auto limit = bound->evaluate().as<int64_t>();
-    if (!result || limit < *result) {
+    const auto limit =
+        inclusiveBound(bound->evaluate().as<int64_t>(), true, strict);
+    if (limit && (!result || *limit < *result)) {
       result = limit;
     }
   }
@@ -2539,45 +2606,44 @@ std::optional<int64_t> logicalUpperBound(Val* value, const Context& context) {
 // A logical size bound applies to a packed input only when packing preserves
 // its value. A bound on a compound expression like min(size, 16) does not
 // establish that its operands fit.
-bool packedMetadataIsExact(Val* value, const Context& context) {
-  if (!value->container()->isA<kir::Kernel>() ||
-      value->kernel()->indexType() != DataType::Int32) {
+bool narrowedInputsAreExact(Val* value, const Context& context) {
+  if (!value->container()->isA<kir::Kernel>()) {
     return true;
   }
-  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value) ||
-      (value->dtype() == DataType::Index && value->isFusionInput())) {
+  if (isNarrowedInput(value)) {
     const auto lower = logicalLowerBound(value, context);
     const auto upper = logicalUpperBound(value, context);
-    return lower && *lower >= 0 && upper &&
+    return lower && *lower >= std::numeric_limits<int32_t>::min() && upper &&
         *upper <= std::numeric_limits<int32_t>::max();
   }
-  if (!value->isIntegralScalar() ||
-      isUnsignedIntegralType(value->dtype())) {
+  if (isNarrowingCast(value)) {
     return false;
   }
   const auto* definition = value->definition();
-  const auto* cast = dynamic_cast<const UnaryOp*>(definition);
-  if (cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast &&
-      resolveIndexDtype(value->dtype(), value->container()) == DataType::Int32 &&
-      resolveIndexDtype(cast->in()->dtype(), value->container()) !=
-          DataType::Int32) {
-    return false;
-  }
   return definition == nullptr ||
       std::ranges::all_of(definition->inputs(), [&](Val* input) {
-        return packedMetadataIsExact(input, context);
-      });
+           return !input->isScalar() || narrowedInputsAreExact(input, context);
+         });
 }
 
-// Project a bound on one factor by dividing by positive lower bounds of the
-// remaining factors. The bound is mathematical and this proof neither folds
-// the product nor emits any arithmetic.
+// Project a bound on a subproduct by dividing by positive lower bounds of
+// the omitted factors. This proof neither folds the product nor emits any
+// arithmetic.
 std::optional<int64_t> productFactorUpperBound(
     Val* value,
     const Context& context,
     SignDomain domain) {
+  if (context.getProductUpperBounds().empty()) {
+    return std::nullopt;
+  }
   std::optional<int64_t> result;
   const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  std::vector<Val*> query_factors;
+  if (const auto* mul = toFlattenedMul(value->definition())) {
+    query_factors = mul->inputs();
+  } else {
+    collectProductFactors(value, query_factors);
+  }
   for (const auto& [product, upper, evaluated] :
        context.getProductUpperBounds()) {
     if ((domain == SignDomain::Logical && evaluated) ||
@@ -2591,27 +2657,38 @@ std::optional<int64_t> productFactorUpperBound(
     }
     std::vector<Val*> factors;
     collectProductFactors(product, factors);
-    const auto matched = std::ranges::find_if(factors, [&](Val* factor) {
-      return domain == SignDomain::Logical
-          ? isBoundedByLogicalSum(factor, value, context)
-          : sameProductFactor(factor, value, context);
-    });
-    if (matched == factors.end() ||
+    if (query_factors.size() > factors.size()) {
+      continue;
+    }
+    std::vector<bool> matched(factors.size());
+    const auto matches_factor = [&](Val* query) {
+      for (const auto& [idx, factor] : enumerate(factors)) {
+        if (!matched[idx] &&
+            (domain == SignDomain::Logical && query_factors.size() == 1
+                 ? isBoundedByLogicalSum(factor, query, context)
+                 : sameProductFactor(factor, query, context))) {
+          matched[idx] = true;
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!std::ranges::all_of(query_factors, matches_factor) ||
         (domain == SignDomain::Emitted && !evaluated &&
-         !packedMetadataIsExact(value, context))) {
+         !narrowedInputsAreExact(value, context))) {
       continue;
     }
     bool projected = true;
-    for (auto it = factors.begin(); it != factors.end(); ++it) {
-      if (it == matched) {
+    for (const auto& [idx, factor] : enumerate(factors)) {
+      if (matched[idx]) {
         continue;
       }
       const bool use_emitted = domain == SignDomain::Emitted &&
-          (evaluated || packedMetadataIsExact(*it, context));
+          (evaluated || narrowedInputsAreExact(factor, context));
       const auto lower = use_emitted
           ? constantBound(
-                *it, false, context, {.use_inherited_ordering = false})
-          : logicalLowerBound(*it, context);
+                factor, false, context, {.use_inherited_ordering = false})
+          : logicalLowerBound(factor, context);
       if (!lower || *lower <= 0) {
         projected = false;
         break;
@@ -2776,7 +2853,7 @@ bool isProductBoundedByAxiom(
     std::vector<Val*> reference_factors;
     collectProductFactors(product, reference_factors);
     if (!evaluated && !std::ranges::all_of(reference_factors, [&](Val* factor) {
-          return packedMetadataIsExact(factor, context);
+          return narrowedInputsAreExact(factor, context);
         })) {
       continue;
     }
@@ -3280,12 +3357,8 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   const auto dtype =
       prove::resolveIndexDtype(product_dtype, value->container());
   const bool in_kernel = value->container()->isA<kir::Kernel>();
-  const bool packed_index =
-      in_kernel && value->kernel()->indexType() == DataType::Int32;
-  const bool packed_numerator =
-      packed_index && prove::hasNarrowTensorMetadata(numerator);
-  const bool packed_denominator =
-      packed_index && prove::hasNarrowTensorMetadata(denominator);
+  const bool packed_numerator = prove::dependsOnNarrowedInput(numerator);
+  const bool packed_denominator = prove::dependsOnNarrowedInput(denominator);
   if (in_kernel && (dtype == DataType::Int32 || dtype == DataType::Int) &&
       (!prove::emitsSignedInteger(rhs, dtype) ||
        !prove::emitsSignedInteger(denominator, dtype) ||
@@ -3330,7 +3403,7 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
     }
     if (nonnegative_denominator) {
       if (packed_numerator || packed_denominator ||
-          (packed_index && prove::hasNarrowTensorMetadata(rhs))) {
+          prove::dependsOnNarrowedInput(rhs)) {
         return value;
       }
     } else if (

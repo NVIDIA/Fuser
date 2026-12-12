@@ -855,7 +855,8 @@ TEST_F(ExprSimplifierTest, SignProve) {
   assertProvedNonZero("1"_);
   assertProvedNonZero("2"_);
 
-  assertProvedNonNegative("T123.logical_size[3]"_);
+  assertProvedNonNegative(
+      "T123.logical_size[3]"_, {"T123.logical_size[3] >= 0"_});
   assertProvedNonNegative("T123.alloc_stride[3]"_);
 
   std::vector<Val*> assumptions{
@@ -1648,6 +1649,86 @@ TEST(ExprSimplifierCpuTest, SignedPredicateUsesConcretizedInputSize) {
   }
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsPackedProductBounds) {
+  constexpr int64_t safe_cap = (std::numeric_limits<int32_t>::max() / 16) * 16;
+  for (int64_t cap : {0L, safe_cap, safe_cap + 4}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+    FusionGuard guard(&kernel);
+    auto* size = "T0.logical_size[0]"_;
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    auto* four = IrBuilder::create<Val>(4L, DataType::Index);
+    auto* threshold = IrBuilder::create<Val>(16L, DataType::Index);
+    auto* sum = IrBuilder::addExpr(size, four);
+    auto* divisor = IrBuilder::ceilDivExpr(sum, four);
+    auto* predicate =
+        IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), threshold);
+    const std::vector<Val*> assumptions = {
+        IrBuilder::geExpr(numerator, kernel.zeroVal())};
+    kernel.assumePositive(size);
+    if (cap != 0) {
+      kernel.assume(
+          IrBuilder::leExpr(
+              IrBuilder::mulExpr(four, sum), IrBuilder::create<Val>(cap)));
+    }
+
+    auto* rewritten = simplifyExpr(predicate, {}, assumptions);
+    if (cap == safe_cap) {
+      auto* comparison = dynamic_cast<BinaryOp*>(rewritten->definition());
+      ASSERT_NE(comparison, nullptr);
+      EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+      EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+    } else {
+      EXPECT_TRUE(rewritten->sameAs(predicate));
+    }
+  }
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulChecksFixedInt32InputPacking) {
+  auto* fusion = FusionGuard::getCurFusion();
+  fusion->addInput(IrBuilder::create<Val>(DataType::Int32));
+  kir::Kernel kernel(fusion, DataType::Int);
+  FusionGuard guard(&kernel);
+  auto* divisor = kernel.inputs().front();
+  auto* numerator = IrBuilder::create<Val>(DataType::Int32);
+  auto* two = IrBuilder::create<Val>(2L, DataType::Int32);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), two);
+  const std::vector<Val*> assumptions = {
+      IrBuilder::geExpr(numerator, kernel.zeroVal(DataType::Int32))};
+  kernel.assumePositive(divisor);
+  EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+
+  kernel.assume(
+      IrBuilder::leExpr(divisor, IrBuilder::create<Val>(64L, DataType::Int32)));
+  auto* result = simplifyExpr(predicate, {}, assumptions);
+  auto* comparison = dynamic_cast<BinaryOp*>(result->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Int32);
+}
+
+TEST_F(ExprSimplifierTest, PackedLogicalMinDoesNotBoundItsInput) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* size = "T0.logical_size[0]"_;
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
+  auto* sixteen = IrBuilder::create<Val>(16L, DataType::Index);
+  auto* divisor = IrBuilder::minExpr(size, sixteen);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), two);
+  kernel.assumePositive(size);
+  kernel.assumePositive(divisor);
+  kernel.assume(
+      IrBuilder::leExpr(
+          IrBuilder::mulExpr(two, divisor), IrBuilder::create<Val>(32L)));
+
+  EXPECT_TRUE(
+      simplifyExpr(
+          predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())})
+          ->sameAs(predicate));
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulKeepsNarrowedNegativeThreshold) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
   FusionGuard guard(&kernel);
@@ -1834,6 +1915,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsStaticInputExtent) {
   fusion->addInput(makeConcreteTensor({-1, 0}));
   kir::Kernel kernel(fusion, DataType::Int);
   FusionGuard guard(&kernel);
+  replaceSymbolicSizes(&kernel);
   auto* index = IrBuilder::create<Val>(DataType::Index);
   auto* multiplier = IrBuilder::create<Val>(99L, DataType::Index);
   const std::vector<Val*> assumptions = {
@@ -1912,6 +1994,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesInputShapeVolume) {
   fusion->addInput(makeSymbolicTensor(4));
   kir::Kernel kernel(fusion, DataType::Int);
   FusionGuard guard(&kernel);
+  replaceSymbolicSizes(&kernel);
   auto* input = kernel.inputs().front();
   auto* sizes = IrBuilder::getAttrExpr(
       IrBuilder::metadataExpr(input->as<TensorView>()), "logical_size");
