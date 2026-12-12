@@ -1332,6 +1332,27 @@ TEST_F(ReshapeTest, LogicalShapeAssumptions) {
   }
 }
 
+TEST_F(ReshapeTest, AutomaticIndex32ShapeAssumptionsOnKernelReuse) {
+  auto fusion = std::make_unique<Fusion>();
+  FusionGuard guard(fusion.get());
+  auto* input = makeContigTensor(2);
+  fusion->addInput(input);
+  fusion->addOutput(sin(input));
+
+  const KernelArgumentHolder args(
+      at::ones({24, 32}, at::TensorOptions().device(at::kCUDA)));
+  FusionExecutorCache cache(std::move(fusion));
+  cache.runFusionWithInputs(args);
+  auto* runtime = cache.getMostRecentKernelRuntime();
+  ASSERT_EQ(runtime->getIndexType(), PrimDataType::Int32);
+  EXPECT_NE(runtime->getMaybeHeuristicsFor(args), nullptr);
+
+  // Across input IDs the forced-width path skips the automatic range
+  // selection, so matching index types alone cannot justify kernel reuse.
+  EXPECT_EQ(
+      runtime->getMaybeHeuristicsFor(args, PrimDataType::Int32), nullptr);
+}
+
 TEST_F(ReshapeTest, ExpandFlatten) {
 #ifdef FBCODE_CAFFE2
   GTEST_SKIP() << "Fails accuracy on V100 32gb";
