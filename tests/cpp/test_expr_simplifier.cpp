@@ -939,17 +939,17 @@ TEST_F(ExprSimplifierTest, DistributeGcdRemainderDivMod) {
       "i1 * 4 + 3"_,
       "32 * T0.logical_size[0]"_,
       "i1 / ( 8 * T0.logical_size[0] )"_,
-      {"i1 >= 0"_});
+      {"i1 >= 0"_, "T0.logical_size[0] > 0"_});
   expectSimplifiedMod(
       "i1 * 4 + 3"_,
       "32 * T0.logical_size[0]"_,
       "( i1 % ( 8 * T0.logical_size[0] ) ) * 4 + 3"_,
-      {"i1 >= 0"_});
+      {"i1 >= 0"_, "T0.logical_size[0] > 0"_});
   expectSimplifiedDiv(
       "( ( ( blockIdx.x * 128 + threadIdx.x ) % ( T0.logical_size[3] * 24 ) ) * 4 ) + 3"_,
       "32 * T0.logical_size[3]"_,
       "( ( blockIdx.x * 128 + threadIdx.x ) % ( T0.logical_size[3] * 24 ) ) / ( 8 * T0.logical_size[3] )"_,
-      {});
+      {"T0.logical_size[3] > 0"_});
 }
 
 TEST_F(ExprSimplifierTest, DistributeMul) {
@@ -997,9 +997,10 @@ TEST_F(ExprSimplifierTest, Compare) {
   EXPECT_TRUE(simplify("d1 >= d1 * d2"_, "d1 <= 0.0 && d2 >= 1.0"_).as<bool>());
   EXPECT_TRUE(
       simplifyExpr(
-          "ceilDiv( T0.logical_size[0] , 128 ) * 4 >= ceilDiv( T0.logical_size[0] , 128 )"_)
-          ->value()
-          .as<bool>());
+          "ceilDiv( T0.logical_size[0] , 128 ) * 4 >= ceilDiv( T0.logical_size[0] , 128 )"_,
+          {},
+          {"T0.logical_size[0] >= 0"_})
+          ->isTrue());
 
   EXPECT_TRUE(
       simplify("ceilDiv( i1 , i2 ) > 0"_, "i1 > 0 && i2 > 0"_).as<bool>());
