@@ -9,6 +9,7 @@
 
 #include <c10/cuda/CUDAGuard.h>
 
+#include "device_lower/pass/replace_size.h"
 #include "fusion.h"
 #include "fusion_profiler.h"
 #include "fusion_segmenter.h"
@@ -451,36 +452,31 @@ std::unique_ptr<HeuristicParamsList> FusionKernelRuntime::getMaybeHeuristicsFor(
         all_tvs_for_fusion_to_run,
         forced_index_type);
 
-    if (heuristics_ == nullptr) {
-      // Add new scheduler entry for this segmented group
-      heuristics->at(group_to_run->groupId()) =
-          segmented_fusion_->makeInitialHeuristicParams(
-              group_to_run, fusion_to_run_info);
-    } else {
-      // Try to get scheduler entry
-      // NOTE: we are able to skip compile time checks here since the fusion
-      // has already been segmented. During segmentation, each segment must
-      // pass both canScheduleCompileTime and canScheduleRuntime for the
-      // scheduler that accepts the segment. Since we might have different
-      // runtime info than was used during segmentation, we cannot skip
-      // canScheduleRuntime, but it is safe to skip canScheduleCompileTime. We
-      // skip it here to avoid performing expensive fusion traversals on the
-      // dynamic shape path.
-      auto heuristic_params =
-          group_to_run->getMaybeHeuristicParams(fusion_to_run_info);
-      // If unavailable, then return nullptr
-      if (!heuristic_params) {
-        return nullptr;
-      }
-      // Check if this scheduler entry matches the previous entry for this
-      // segmented group. If no match, then return nullptr
-      if (!heuristic_params->sameAs(
-              heuristics_->at(group_to_run->groupId()).get())) {
-        return nullptr;
-      }
-      // Add new scheduler entry for this segmented group
-      heuristics->at(group_to_run->groupId()) = std::move(heuristic_params);
+    // On reuse, the existing group has already passed compile-time scheduler
+    // checks. getMaybeHeuristicParams only checks the new runtime information.
+    auto heuristic_params = heuristics_ == nullptr
+        ? segmented_fusion_->makeInitialHeuristicParams(
+              group_to_run, fusion_to_run_info)
+        : group_to_run->getMaybeHeuristicParams(fusion_to_run_info);
+    if (heuristic_params == nullptr) {
+      return nullptr;
     }
+    heuristic_params->has_automatic_index32_bounds =
+        !forced_index_type.has_value() &&
+        fusion_to_run_info.getIndexType() == PrimDataType::Int32 &&
+        heuristic_params->cparams.index_type == PrimDataType::Int32;
+    const auto group_id = group_to_run->groupId();
+    if (heuristics_ != nullptr) {
+      const auto& previous = heuristics_->at(group_id);
+      // Forced selection bypasses the bounds used by the automatically
+      // selected kernel. Keep the bounds associated with its input shapes.
+      if (heuristic_params->has_automatic_index32_bounds !=
+              previous->has_automatic_index32_bounds ||
+          !heuristic_params->sameAs(previous.get())) {
+        return nullptr;
+      }
+    }
+    heuristics->at(group_id) = std::move(heuristic_params);
 
     // Generate metadata for the fusion's outputs
     auto group_runtime_outputs = inferOutputMetaTensor(
@@ -643,6 +639,9 @@ void FusionKernelRuntime::compileKernel(
     fusion_to_run->printMath();
   }
   FusionGuard fg(fusion_to_run.get());
+  if (heuristic_params->has_automatic_index32_bounds) {
+    recordAutomaticIndex32ShapeAssumptions(fusion_to_run.get());
+  }
   if (auto_schedule_) {
     SchedulerEntry::makeSchedulerInstance(heuristic_params->scheduler_type)
         ->schedule(fusion_to_run.get(), heuristic_params);
