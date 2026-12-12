@@ -13,6 +13,7 @@
 #include <kernel.h>
 #include <logical_domain_map.h>
 #include <multidevice/utils.h>
+#include <options.h>
 #include <scheduler/registry_utils.h>
 #include <val_graph.h>
 
@@ -205,8 +206,7 @@ class TensorShapeAssumptions {
   TensorShapeAssumptions(Fusion* fusion, int64_t upper_limit)
       : fusion_(fusion), upper_limit_(upper_limit) {}
 
-  void record(const std::vector<Val*>& shape) {
-    bool positive_volume = true;
+  void record(const std::vector<Val*>& shape, bool has_volume_bound = true) {
     std::vector<Val*> factors;
     for (auto* extent : shape) {
       if (extent->dtype() != DataType::Index &&
@@ -216,7 +216,7 @@ class TensorShapeAssumptions {
       }
       if (extent->isConstInt()) {
         const auto size = extent->evaluate().as<int64_t>();
-        positive_volume &= size > 0;
+        has_volume_bound &= size > 0;
         if (size <= 1) {
           continue;
         }
@@ -228,7 +228,7 @@ class TensorShapeAssumptions {
 
     const auto symbolic = std::ranges::find_if(
         factors, [](Val* extent) { return !extent->isConstInt(); });
-    if (!positive_volume || symbolic == factors.end() ||
+    if (!has_volume_bound || symbolic == factors.end() ||
         !volumes_.insert(factors).second) {
       return;
     }
@@ -265,12 +265,21 @@ void recordLogicalShapeAssumptions(kir::Kernel* kernel) {
       continue;
     }
     std::vector<Val*> shape;
+    bool has_volume_bound = true;
     for (auto* id : tensor->getLogicalDomain()) {
-      if (!id->isReduction() && !id->isStride()) {
+      if (id->isReduction()) {
+        continue;
+      }
+      if (tensor->isFusionInput() && !bindsLogicalSize(id)) {
+        // An unexpanded input broadcast may use a nominal extent that
+        // does not bind the actual logical size.
+        has_volume_bound = false;
+      }
+      if (!id->isStride()) {
         shape.push_back(id->getMaybeExpandedExtent());
       }
     }
-    assumptions.record(shape);
+    assumptions.record(shape, has_volume_bound);
 
     // Lowering can read input sizes directly as well as through the
     // representative extents from exact mapping. Bind the same shape facts
@@ -291,7 +300,7 @@ void recordLogicalShapeAssumptions(kir::Kernel* kernel) {
               ? logicalSize(tensor, axis)
               : extent);
     }
-    assumptions.record(shape);
+    assumptions.record(shape, has_volume_bound);
   }
 }
 
