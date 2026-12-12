@@ -16,7 +16,6 @@
 #include <ir/iostream.h>
 #include <ir/utils.h>
 #include <kernel.h>
-#include <multidevice/utils.h>
 #include <options.h>
 #include "base.h"
 
@@ -292,8 +291,18 @@ class Context {
     return raw_less_equal_;
   }
 
-  const std::vector<std::pair<Val*, Val*>>& getProductUpperBounds() const {
+  struct ProductUpperBound {
+    Val* product;
+    Val* upper;
+    bool evaluated;
+  };
+
+  const std::vector<ProductUpperBound>& getProductUpperBounds() const {
     return product_upper_bounds_;
+  }
+
+  const std::vector<std::pair<Val*, Val*>>& getBoundAxioms() const {
+    return bound_axioms_;
   }
 
   bool areEqual(Val* lhs, Val* rhs) const {
@@ -395,7 +404,7 @@ class Context {
     return nullptr;
   }
 
-  void assumeEquality(Val* lhs, Val* rhs) {
+  void assumeEquality(Val* lhs, Val* rhs, bool explicit_fact) {
     if (!compatibleEqualityOperands(lhs, rhs)) {
       return;
     }
@@ -406,9 +415,17 @@ class Context {
       return;
     }
     if (dependsOnPackedMetadata(lhs) || dependsOnPackedMetadata(rhs)) {
-      // A logical extent equality can be recorded before metadata is packed.
-      // It does not equate signed device values after narrowing.
-      return;
+      const auto is_packed_size = [](Val* value) {
+        return value->dtype() == DataType::Index && ir_utils::isTensorSize(value);
+      };
+      // Equal logical sizes narrow identically. Keep this class for logical
+      // facts: equality of the already packed values alone is insufficient.
+      if (explicit_fact ||
+          !((is_packed_size(lhs) &&
+             (is_packed_size(rhs) || rhs->isConstInt())) ||
+            (is_packed_size(rhs) && lhs->isConstInt()))) {
+        return;
+      }
     }
     const auto record = [&](Val* value) {
       if (auto* member = findEqualityOperand(value)) {
@@ -451,10 +468,22 @@ class Context {
           binary->getBinaryOpType() == BinaryOpType::Mul;
     };
     if (!strict && is_product(lhs) && rhs->isConstInt()) {
-      product_upper_bounds_.emplace_back(lhs, rhs);
+      product_upper_bounds_.push_back({lhs, rhs, explicit_fact});
       if (!explicit_fact) {
-        // An axiom on a mathematical product bounds its value. In particular,
-        // a zero factor can leave an earlier multiplication unbounded.
+        // A mathematical product bound does not establish that its
+        // multiplication tree has already been evaluated in range.
+        return;
+      }
+    }
+    if (!explicit_fact && !strict && lhs->isIntegralScalar() &&
+        rhs->isIntegralScalar() && !isUnsignedIntegralType(lhs->dtype()) &&
+        !isUnsignedIntegralType(rhs->dtype()) &&
+        ((lhs->isOne() && !rhs->isConst()) ||
+         (!lhs->isConst() && rhs->isConstInt()))) {
+      // Shape bounds use inclusive comparisons. Presegmentation's legacy
+      // positivity axioms are strict and can refer to unpacked sizes.
+      bound_axioms_.emplace_back(lhs, rhs);
+      if (dependsOnPackedMetadata(lhs) || dependsOnPackedMetadata(rhs)) {
         return;
       }
     }
@@ -478,7 +507,7 @@ class Context {
       switch (bop->getBinaryOpType()) {
         case BinaryOpType::Eq:
           if (a->isABool()) {
-            assumeEquality(bop->lhs(), bop->rhs());
+            assumeEquality(bop->lhs(), bop->rhs(), explicit_fact);
           }
           break;
         case BinaryOpType::LT:
@@ -510,7 +539,8 @@ class Context {
   std::vector<std::pair<Val*, Val*>> explicit_less_equal_;
   std::vector<std::pair<Val*, Val*>> raw_less_than_;
   std::vector<std::pair<Val*, Val*>> raw_less_equal_;
-  std::vector<std::pair<Val*, Val*>> product_upper_bounds_;
+  std::vector<ProductUpperBound> product_upper_bounds_;
+  std::vector<std::pair<Val*, Val*>> bound_axioms_;
   DisjointSets<Val*> equalities_;
   std::unordered_map<Val*, Val*> equality_normal_forms_;
   std::unordered_map<const VectorOfUniqueEntries<Val*>*, Val*>
@@ -2076,84 +2106,20 @@ bool isProductInRange(
       lessEqual(lhs, IrBuilder::create<Val>(upper), context);
 }
 
-struct InputTensorExtent {
-  TensorView* tensor;
-  Val* sizes;
-  int64_t axis;
-  const IterDomain* domain;
-};
-
-// Recognize only the logical sizes supplied by the executor for an input
-// tensor. Allocation sizes, sharding, and packed element types can describe a
-// different shape from the one whose element count ATen checked.
-std::optional<InputTensorExtent> inputTensorExtent(Val* value) {
-  if (value->dtype() != DataType::Index ||
-      !value->container()->isA<kir::Kernel>() ||
-      value->kernel()->indexType() != PrimDataType::Int ||
-      isOptionEnabled(EnableOption::HostIrJit)) {
-    return std::nullopt;
-  }
-  auto* item = dynamic_cast<GetItem*>(value->definition());
-  if (item == nullptr || !item->index()->isConstInt()) {
-    return std::nullopt;
-  }
-  auto* attr = dynamic_cast<GetAttr*>(item->array()->definition());
-  if (attr == nullptr || attr->attr() != "logical_size") {
-    return std::nullopt;
-  }
-  auto* metadata = dynamic_cast<GetMetaData*>(attr->struct_()->definition());
-  auto* tensor =
-      metadata == nullptr ? nullptr : dynamic_cast<TensorView*>(metadata->in());
-  if (tensor == nullptr || !tensor->isFusionInput() || tensor->isCpuScalar() ||
-      isSharded(tensor) ||
-      getShardedIterDomain(
-          tensor, ParallelType::Stream, DomainType::kAllocation) != nullptr ||
-      !getLastDimAdjustment(tensor->dtype()).isTrivial()) {
-    return std::nullopt;
-  }
-  const auto axis = item->index()->evaluate().as<int64_t>();
-  const auto logical = TensorDomain::noReductions(tensor->getLogicalDomain());
-  if (axis < 0 || axis >= std::ssize(logical)) {
-    return std::nullopt;
-  }
-  return InputTensorExtent{
-      .tensor = tensor,
-      .sizes = item->array(),
-      .axis = axis,
-      .domain = logical.at(axis)};
-}
-
-// Input binding checks constant non-broadcast extents. Their product bounds
-// the selected axis because a tensor's logical element count fits in int64_t.
-std::optional<int64_t> inputExtentUpperBound(Val* value) {
-  auto extent = inputTensorExtent(value);
-  if (!extent) {
-    return std::nullopt;
-  }
-  const auto max = std::numeric_limits<int64_t>::max();
-  int64_t other_extents = 1;
-  for (const auto& [axis, id] : enumerate(
-           TensorDomain::noReductions(extent->tensor->getLogicalDomain()))) {
-    if (axis == extent->axis) {
-      continue;
-    }
-    auto* size = id->getMaybeExpandedExtent();
-    if (id->isBroadcast() || !size->isConstInt()) {
-      return std::nullopt;
-    }
-    const auto dim = size->evaluate().as<int64_t>();
-    if (dim <= 0 || dim > max / other_extents) {
-      return std::nullopt;
-    }
-    other_extents *= dim;
-  }
-  return max / other_extents;
-}
-
 struct ConstantBoundOptions {
   bool use_equivalent_bounds = true;
   bool use_inherited_ordering = true;
 };
+
+std::optional<int64_t> declaredBound(
+    Val* value,
+    bool upper,
+    const Context& context);
+bool packedMetadataIsExact(Val* value, const Context& context);
+std::optional<int64_t> productFactorUpperBound(
+    Val* value,
+    const Context& context,
+    SignDomain domain);
 
 // Find an inclusive bound in the value's arithmetic width.
 std::optional<int64_t> constantBound(
@@ -2174,21 +2140,8 @@ std::optional<int64_t> constantBound(
                      : std::numeric_limits<int32_t>::min();
     } else if (!upper) {
       result = 0;
-      const auto extent = inputTensorExtent(value);
-      // Zero logical extents are constants by the time we lower. An
-      // unexpanded broadcast uses extent 1 even when its raw size is zero.
-      if (extent && !extent->tensor->hasDeviceMesh() &&
-          !extent->domain->isStride() &&
-          (!extent->domain->isBroadcast() ||
-           extent->domain->hasExpandedExtent())) {
-        auto* size = extent->domain->getMaybeExpandedExtent();
-        if (!size->isA<NamedScalar>() && !size->isZeroInt()) {
-          result = 1;
-        }
-      }
     } else if (dtype == DataType::Int || dtype == DataType::Index) {
-      result = inputExtentUpperBound(value).value_or(
-          std::numeric_limits<int64_t>::max());
+      result = std::numeric_limits<int64_t>::max();
     }
   } else if (auto* extremum = dynamic_cast<FOp*>(value->definition());
              extremum != nullptr &&
@@ -2281,6 +2234,18 @@ std::optional<int64_t> constantBound(
       explicit_only ? context.getExplicitLessThan()
                     : context.getKnownLessThan(),
       true);
+  const auto improve = [&](std::optional<int64_t> bound) {
+    if (bound && (!result || (upper ? *bound < *result : *bound > *result))) {
+      result = bound;
+    }
+  };
+  if (auto bound = declaredBound(value, upper, context);
+      bound && packedMetadataIsExact(value, context)) {
+    improve(bound);
+  }
+  if (upper && (!result || *result > 0)) {
+    improve(productFactorUpperBound(value, context, SignDomain::Emitted));
+  }
   if (options.use_equivalent_bounds) {
     if (const auto* equivalents = context.equivalentValues(value)) {
       for (auto* equivalent : *equivalents) {
@@ -2295,10 +2260,7 @@ std::optional<int64_t> constantBound(
             context,
             {.use_equivalent_bounds = false,
              .use_inherited_ordering = options.use_inherited_ordering});
-        if (bound &&
-            (!result || (upper ? *bound < *result : *bound > *result))) {
-          result = bound;
-        }
+        improve(bound);
       }
     }
   }
@@ -2497,6 +2459,172 @@ void collectProductFactors(Val* value, std::vector<Val*>& factors) {
   }
 }
 
+std::optional<int64_t> declaredBound(
+    Val* value,
+    bool upper,
+    const Context& context) {
+  std::optional<int64_t> result;
+  for (const auto& [lhs, rhs] : context.getBoundAxioms()) {
+    auto* subject = upper ? lhs : rhs;
+    auto* bound = upper ? rhs : lhs;
+    if (!bound->isConstInt() || !sameProductFactor(subject, value, context)) {
+      continue;
+    }
+    const auto limit = bound->evaluate().as<int64_t>();
+    if (!result || (upper ? limit < *result : limit > *result)) {
+      result = limit;
+    }
+  }
+  return result;
+}
+
+std::optional<int64_t> logicalLowerBound(Val* value, const Context& context) {
+  auto* literal = context.equalConstant(value);
+  if (literal->isConstInt() && !isUnsignedIntegralType(literal->dtype())) {
+    return literal->evaluate().as<int64_t>();
+  }
+  auto lower = declaredBound(value, false, context);
+  if (!lower && ir_utils::isTensorSize(value)) {
+    lower = 0;
+  }
+  return lower;
+}
+
+// In a mathematical sum with nonnegative other terms, an addend is no
+// greater than the sum.
+bool isBoundedByLogicalSum(Val* sum, Val* value, const Context& context) {
+  if (sameProductFactor(sum, value, context)) {
+    return true;
+  }
+  const auto* definition = sum->definition();
+  const auto* binary = dynamic_cast<const BinaryOp*>(definition);
+  const auto* flattened = dynamic_cast<const FOp*>(definition);
+  if ((binary == nullptr || binary->getBinaryOpType() != BinaryOpType::Add) &&
+      (flattened == nullptr || flattened->getOpType() != BinaryOpType::Add)) {
+    return false;
+  }
+  bool matched = false;
+  for (auto* operand : definition->inputs()) {
+    if (!matched && isBoundedByLogicalSum(operand, value, context)) {
+      matched = true;
+      continue;
+    }
+    const auto lower = logicalLowerBound(operand, context);
+    if (!lower || *lower < 0) {
+      return false;
+    }
+  }
+  return matched;
+}
+
+std::optional<int64_t> logicalUpperBound(Val* value, const Context& context) {
+  auto* literal = context.equalConstant(value);
+  if (literal->isConstInt() && !isUnsignedIntegralType(literal->dtype())) {
+    return literal->evaluate().as<int64_t>();
+  }
+  auto result = productFactorUpperBound(value, context, SignDomain::Logical);
+  for (const auto& [subject, bound] : context.getBoundAxioms()) {
+    if (!bound->isConstInt() ||
+        !isBoundedByLogicalSum(subject, value, context)) {
+      continue;
+    }
+    const auto limit = bound->evaluate().as<int64_t>();
+    if (!result || limit < *result) {
+      result = limit;
+    }
+  }
+  return result;
+}
+
+// A logical size bound applies to a packed input only when packing preserves
+// its value. A bound on a compound expression like min(size, 16) does not
+// establish that its operands fit.
+bool packedMetadataIsExact(Val* value, const Context& context) {
+  if (!value->container()->isA<kir::Kernel>() ||
+      value->kernel()->indexType() != DataType::Int32) {
+    return true;
+  }
+  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value) ||
+      (value->dtype() == DataType::Index && value->isFusionInput())) {
+    const auto lower = logicalLowerBound(value, context);
+    const auto upper = logicalUpperBound(value, context);
+    return lower && *lower >= 0 && upper &&
+        *upper <= std::numeric_limits<int32_t>::max();
+  }
+  if (!value->isIntegralScalar() ||
+      isUnsignedIntegralType(value->dtype())) {
+    return false;
+  }
+  const auto* definition = value->definition();
+  const auto* cast = dynamic_cast<const UnaryOp*>(definition);
+  if (cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast &&
+      resolveIndexDtype(value->dtype(), value->container()) == DataType::Int32 &&
+      resolveIndexDtype(cast->in()->dtype(), value->container()) !=
+          DataType::Int32) {
+    return false;
+  }
+  return definition == nullptr ||
+      std::ranges::all_of(definition->inputs(), [&](Val* input) {
+        return packedMetadataIsExact(input, context);
+      });
+}
+
+// Project a bound on one factor by dividing by positive lower bounds of the
+// remaining factors. The bound is mathematical and this proof neither folds
+// the product nor emits any arithmetic.
+std::optional<int64_t> productFactorUpperBound(
+    Val* value,
+    const Context& context,
+    SignDomain domain) {
+  std::optional<int64_t> result;
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  for (const auto& [product, upper, evaluated] :
+       context.getProductUpperBounds()) {
+    if ((domain == SignDomain::Logical && evaluated) ||
+        isUnsignedIntegralType(upper->dtype()) ||
+        !emitsSignedInteger(product, dtype)) {
+      continue;
+    }
+    auto limit = upper->evaluate().as<int64_t>();
+    if (limit < 0) {
+      continue;
+    }
+    std::vector<Val*> factors;
+    collectProductFactors(product, factors);
+    const auto matched = std::ranges::find_if(factors, [&](Val* factor) {
+      return domain == SignDomain::Logical
+          ? isBoundedByLogicalSum(factor, value, context)
+          : sameProductFactor(factor, value, context);
+    });
+    if (matched == factors.end() ||
+        (domain == SignDomain::Emitted && !evaluated &&
+         !packedMetadataIsExact(value, context))) {
+      continue;
+    }
+    bool projected = true;
+    for (auto it = factors.begin(); it != factors.end(); ++it) {
+      if (it == matched) {
+        continue;
+      }
+      const bool use_emitted = domain == SignDomain::Emitted &&
+          (evaluated || packedMetadataIsExact(*it, context));
+      const auto lower = use_emitted
+          ? constantBound(
+                *it, false, context, {.use_inherited_ordering = false})
+          : logicalLowerBound(*it, context);
+      if (!lower || *lower <= 0) {
+        projected = false;
+        break;
+      }
+      limit /= *lower;
+    }
+    if (projected && (!result || limit < *result)) {
+      result = limit;
+    }
+  }
+  return result;
+}
+
 // Keep a proved product in its original order through later simplifier passes.
 Val* preserveProduct(Val* product) {
   auto* groups = preservedProductGroups(product->container());
@@ -2635,7 +2763,8 @@ bool isProductBoundedByAxiom(
   const auto limit = dtype == DataType::Int
       ? std::numeric_limits<int64_t>::max()
       : std::numeric_limits<int32_t>::max();
-  for (const auto& [product, upper] : context.getProductUpperBounds()) {
+  for (const auto& [product, upper, evaluated] :
+       context.getProductUpperBounds()) {
     if (isUnsignedIntegralType(upper->dtype()) ||
         !emitsSignedInteger(product, dtype)) {
       continue;
@@ -2646,68 +2775,17 @@ bool isProductBoundedByAxiom(
     }
     std::vector<Val*> reference_factors;
     collectProductFactors(product, reference_factors);
+    if (!evaluated && !std::ranges::all_of(reference_factors, [&](Val* factor) {
+          return packedMetadataIsExact(factor, context);
+        })) {
+      continue;
+    }
     if (isProductBoundedByNonnegativeProduct(
             factors, reference_factors, context)) {
       return true;
     }
   }
   return false;
-}
-
-// Identify a single executor input whose distinct axes supply the factors.
-std::pair<TensorView*, std::vector<Val*>> getInputShape(
-    std::span<Val* const> factors,
-    const Context& context) {
-  TensorView* tensor = nullptr;
-  Val* logical_sizes = nullptr;
-  std::vector<Val*> shape;
-  for (auto* operand : factors) {
-    while (auto* input = boundedProductOperand(operand)) {
-      operand = input;
-    }
-    auto extent = inputTensorExtent(operand);
-    if (tensor != nullptr && (!extent || extent->tensor != tensor)) {
-      extent.reset();
-      if (const auto* equivalents = context.equivalentValues(operand)) {
-        for (auto* equivalent : *equivalents) {
-          auto alias = inputTensorExtent(equivalent);
-          if (alias && alias->tensor == tensor &&
-              shape[alias->axis] == nullptr) {
-            extent = alias;
-            operand = equivalent;
-            break;
-          }
-        }
-      }
-    }
-    if (!extent) {
-      return {};
-    }
-    if (tensor == nullptr) {
-      tensor = extent->tensor;
-      logical_sizes = extent->sizes;
-      shape.resize(
-          TensorDomain::noReductions(tensor->getLogicalDomain()).size());
-    }
-    if (shape[extent->axis] != nullptr) {
-      return {};
-    }
-    shape[extent->axis] = operand;
-  }
-  for (auto axis : arange(shape.size())) {
-    if (shape[axis] == nullptr) {
-      shape[axis] = IrBuilder::getItemExpr(logical_sizes, (int64_t)axis);
-    }
-  }
-  return {tensor, std::move(shape)};
-}
-
-bool isProductBoundedByInputShapeVolume(
-    std::span<Val* const> factors,
-    const Context& context) {
-  const auto [tensor, shape] = getInputShape(factors, context);
-  return tensor != nullptr &&
-      isProductBoundedByNonnegativeProduct(factors, shape, context);
 }
 
 } // namespace prove
@@ -3158,14 +3236,6 @@ Val* boundedPredicateProduct(
         assoc_comm::unflatten(threshold, context),
         assoc_comm::unflatten(denominator, context));
     return prove::preserveProduct(product);
-  }
-  // A logical tensor volume establishes an Int64 bound. A narrower
-  // product needs its own proof above.
-  if (dtype != DataType::Int) {
-    return nullptr;
-  }
-  if (prove::isProductBoundedByInputShapeVolume(factors, context)) {
-    return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
   }
   return prove::productFromAssumptions(factors, dtype, context);
 }
