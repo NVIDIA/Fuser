@@ -1720,47 +1720,66 @@ TEST(ExprSimplifierCpuTest, ProvesNonnegativeQuotientWithPackedProductDivisor) {
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
-  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
-  FusionGuard guard(&kernel);
-  auto* rows = "T0.logical_size[0]"_;
-  auto* columns = "T0.logical_size[1]"_;
-  auto* linear_index = IrBuilder::create<Val>(DataType::Index);
-  auto* four = IrBuilder::create<Val>(4L, DataType::Index);
-  auto* one = kernel.oneVal();
-  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
-  auto* padded_rows = IrBuilder::addExpr(IrBuilder::addExpr(rows, four), four);
-  auto* padded_columns =
-      IrBuilder::addExpr(IrBuilder::addExpr(columns, one), one);
-  kernel.assumePositive(rows);
-  kernel.assumePositive(columns);
-  kernel.assume(
-      IrBuilder::leExpr(
-          IrBuilder::mulExpr(padded_rows, padded_columns),
-          IrBuilder::create<Val>(
-              int64_t{std::numeric_limits<int32_t>::max()})));
+  for (bool floating_padding : {false, true}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+    FusionGuard guard(&kernel);
+    auto* rows = "T0.logical_size[0]"_;
+    auto* columns = "T0.logical_size[1]"_;
+    auto* linear_index = IrBuilder::create<Val>(DataType::Index);
+    const auto index = [](int64_t value) {
+      return IrBuilder::create<Val>(value, DataType::Index);
+    };
+    const int64_t padding = floating_padding ? 17 : 4;
+    auto* pad = index(padding);
+    if (floating_padding) {
+      auto* multiplier =
+          IrBuilder::maybeCastExpr(DataType::Float, IrBuilder::create<Val>(7L));
+      auto* offset = IrBuilder::mulExpr(
+          IrBuilder::create<Val>(2.5, DataType::Float), multiplier);
+      pad = IrBuilder::maybeCastExpr(
+          DataType::Index, IrBuilder::maybeCastExpr(DataType::Int, offset));
+    }
+    const auto padded = [&](Val* extent) {
+      return IrBuilder::addExpr(IrBuilder::addExpr(extent, pad), pad);
+    };
+    kernel.assumePositive(rows);
+    kernel.assumePositive(columns);
+    kernel.assume(
+        IrBuilder::leExpr(
+            IrBuilder::mulExpr(padded(rows), padded(columns)),
+            IrBuilder::create<Val>(
+                int64_t{std::numeric_limits<int32_t>::max()})));
 
-  const std::vector<Val*> assumptions{
-      IrBuilder::geExpr(linear_index, kernel.zeroVal())};
-  const auto predicate = [&](int64_t padding) {
-    auto* limit = IrBuilder::addExpr(
-        rows, IrBuilder::create<Val>(padding, DataType::Index));
-    return IrBuilder::ltExpr(
-        IrBuilder::divExpr(linear_index, IrBuilder::addExpr(columns, two)),
-        limit);
-  };
+    const std::vector<Val*> assumptions{
+        IrBuilder::geExpr(linear_index, kernel.zeroVal())};
+    auto* divisor = IrBuilder::addExpr(columns, index(2 * padding));
+    const auto predicate = [&](int64_t offset) {
+      return IrBuilder::ltExpr(
+          IrBuilder::divExpr(linear_index, divisor),
+          IrBuilder::addExpr(rows, index(offset)));
+    };
 
-  auto* safe = simplifyExpr(predicate(4), {}, assumptions);
-  auto* comparison = dynamic_cast<BinaryOp*>(safe->definition());
-  ASSERT_NE(comparison, nullptr);
-  EXPECT_TRUE(comparison->lhs()->sameAs(linear_index));
-  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+    auto* safe = simplifyExpr(predicate(padding), {}, assumptions);
+    auto* comparison = dynamic_cast<BinaryOp*>(safe->definition());
+    ASSERT_NE(comparison, nullptr);
+    EXPECT_TRUE(comparison->lhs()->sameAs(linear_index));
+    EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
 
-  auto* unsafe = predicate(9);
-  EXPECT_TRUE(simplifyExpr(unsafe, {}, assumptions)->sameAs(unsafe));
+    auto* unsafe = predicate(2 * padding + 1);
+    EXPECT_TRUE(simplifyExpr(unsafe, {}, assumptions)->sameAs(unsafe));
+  }
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsNormalizedVolumeBound) {
-  for (auto cap : {int64_t{1} << 30, std::numeric_limits<int64_t>::max()}) {
+  constexpr int64_t index32_cap = int64_t{1} << 30;
+  enum class WidthExpression { Nested, CastOffset, MixedWidth };
+  for (const auto& [cap, width_expression] :
+       {std::pair{index32_cap, WidthExpression::Nested},
+        std::pair{index32_cap, WidthExpression::CastOffset},
+        std::pair{index32_cap, WidthExpression::MixedWidth},
+        std::pair{
+            std::numeric_limits<int64_t>::max(),
+            WidthExpression::MixedWidth}}) {
     kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
     FusionGuard guard(&kernel);
     const auto index = [](int64_t value) {
@@ -1772,9 +1791,28 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsNormalizedVolumeBound) {
     auto* width = IrBuilder::addExpr(size, index(1536));
     auto* resized_width =
         IrBuilder::addExpr(IrBuilder::subExpr(width, index(768)), index(768));
+    if (width_expression == WidthExpression::CastOffset) {
+      auto* pad = IrBuilder::create<Val>(768L);
+      auto* offset = IrBuilder::maybeCastExpr(
+          DataType::Index,
+          IrBuilder::addExpr(
+              IrBuilder::addExpr(kernel.zeroVal(DataType::Int), pad), pad));
+      resized_width = IrBuilder::addExpr(size, offset);
+    } else if (width_expression == WidthExpression::MixedWidth) {
+      const auto index_op = [](BinaryOpType op, Val* lhs, Val* rhs) {
+        auto* output = IrBuilder::create<Val>(DataType::Index);
+        IrBuilder::create<BinaryOp>(op, output, lhs, rhs);
+        return output;
+      };
+      auto* expanded =
+          index_op(BinaryOpType::Add, size, IrBuilder::create<Val>(1536L));
+      auto* cropped =
+          index_op(BinaryOpType::Sub, expanded, IrBuilder::create<Val>(768L));
+      resized_width = index_op(BinaryOpType::Add, cropped, index(768));
+    }
     auto* volume =
         IrBuilder::mulExpr(IrBuilder::mulExpr(four, resized_width), index(64));
-    auto* upper_bound = cap == (int64_t{1} << 30)
+    auto* upper_bound = cap == index32_cap
         ? IrBuilder::mulExpr(index(1L << 15), index(1L << 15))
         : IrBuilder::create<Val>(cap);
     kernel.assumePositive(size);
@@ -1785,7 +1823,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsNormalizedVolumeBound) {
         index(256));
     auto* result = simplifyExpr(
         predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
-    if (cap == (int64_t{1} << 30)) {
+    if (cap == index32_cap) {
       auto* comparison = dynamic_cast<BinaryOp*>(result->definition());
       ASSERT_NE(comparison, nullptr);
       EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
