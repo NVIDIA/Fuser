@@ -1726,12 +1726,16 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
   auto* columns = "T0.logical_size[1]"_;
   auto* linear_index = IrBuilder::create<Val>(DataType::Index);
   auto* four = IrBuilder::create<Val>(4L, DataType::Index);
+  auto* one = kernel.oneVal();
+  auto* two = IrBuilder::create<Val>(2L, DataType::Index);
   auto* padded_rows =
       IrBuilder::addExpr(IrBuilder::addExpr(rows, four), four);
+  auto* padded_columns =
+      IrBuilder::addExpr(IrBuilder::addExpr(columns, one), one);
   kernel.assumePositive(rows);
   kernel.assumePositive(columns);
   kernel.assume(IrBuilder::leExpr(
-      IrBuilder::mulExpr(padded_rows, columns),
+      IrBuilder::mulExpr(padded_rows, padded_columns),
       IrBuilder::create<Val>(int64_t{std::numeric_limits<int32_t>::max()})));
 
   const std::vector<Val*> assumptions{
@@ -1740,7 +1744,7 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
     auto* limit = IrBuilder::addExpr(
         rows, IrBuilder::create<Val>(padding, DataType::Index));
     return IrBuilder::ltExpr(
-        IrBuilder::divExpr(linear_index, columns), limit);
+        IrBuilder::divExpr(linear_index, IrBuilder::addExpr(columns, two)), limit);
   };
 
   auto* safe = simplifyExpr(predicate(4), {}, assumptions);
