@@ -1728,15 +1728,16 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
   auto* four = IrBuilder::create<Val>(4L, DataType::Index);
   auto* one = kernel.oneVal();
   auto* two = IrBuilder::create<Val>(2L, DataType::Index);
-  auto* padded_rows =
-      IrBuilder::addExpr(IrBuilder::addExpr(rows, four), four);
+  auto* padded_rows = IrBuilder::addExpr(IrBuilder::addExpr(rows, four), four);
   auto* padded_columns =
       IrBuilder::addExpr(IrBuilder::addExpr(columns, one), one);
   kernel.assumePositive(rows);
   kernel.assumePositive(columns);
-  kernel.assume(IrBuilder::leExpr(
-      IrBuilder::mulExpr(padded_rows, padded_columns),
-      IrBuilder::create<Val>(int64_t{std::numeric_limits<int32_t>::max()})));
+  kernel.assume(
+      IrBuilder::leExpr(
+          IrBuilder::mulExpr(padded_rows, padded_columns),
+          IrBuilder::create<Val>(
+              int64_t{std::numeric_limits<int32_t>::max()})));
 
   const std::vector<Val*> assumptions{
       IrBuilder::geExpr(linear_index, kernel.zeroVal())};
@@ -1744,7 +1745,8 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
     auto* limit = IrBuilder::addExpr(
         rows, IrBuilder::create<Val>(padding, DataType::Index));
     return IrBuilder::ltExpr(
-        IrBuilder::divExpr(linear_index, IrBuilder::addExpr(columns, two)), limit);
+        IrBuilder::divExpr(linear_index, IrBuilder::addExpr(columns, two)),
+        limit);
   };
 
   auto* safe = simplifyExpr(predicate(4), {}, assumptions);
@@ -1768,12 +1770,15 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsNormalizedVolumeBound) {
     auto* numerator = IrBuilder::create<Val>(DataType::Index);
     auto* four = index(4);
     auto* width = IrBuilder::addExpr(size, index(1536));
-    auto* resized_width = IrBuilder::addExpr(
-        IrBuilder::subExpr(width, index(768)), index(768));
-    auto* volume = IrBuilder::mulExpr(
-        IrBuilder::mulExpr(four, resized_width), index(64));
+    auto* resized_width =
+        IrBuilder::addExpr(IrBuilder::subExpr(width, index(768)), index(768));
+    auto* volume =
+        IrBuilder::mulExpr(IrBuilder::mulExpr(four, resized_width), index(64));
+    auto* upper_bound = cap == (int64_t{1} << 30)
+        ? IrBuilder::mulExpr(index(1L << 15), index(1L << 15))
+        : IrBuilder::create<Val>(cap);
     kernel.assumePositive(size);
-    kernel.assume(IrBuilder::leExpr(volume, IrBuilder::create<Val>(cap)));
+    kernel.assume(IrBuilder::leExpr(volume, upper_bound));
 
     auto* predicate = IrBuilder::ltExpr(
         IrBuilder::divExpr(numerator, IrBuilder::ceilDivExpr(width, four)),
@@ -1805,21 +1810,23 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulMatchesReorderedMinFactors) {
   auto* five = index(5);
   auto* four = index(4);
   auto* padded_width = IrBuilder::addExpr(width, index(12));
-  auto* capped_area =
-      IrBuilder::mulExpr(IrBuilder::minExpr(a, five), IrBuilder::minExpr(b, four));
+  auto* capped_area = IrBuilder::mulExpr(
+      IrBuilder::minExpr(a, five), IrBuilder::minExpr(b, four));
   kernel.assumePositive(a);
   kernel.assumePositive(b);
   kernel.assumePositive(depth);
   kernel.assumePositive(width);
-  kernel.assume(IrBuilder::leExpr(
-      IrBuilder::mulExpr(
-          IrBuilder::mulExpr(capped_area, depth), padded_width),
-      IrBuilder::create<Val>(std::numeric_limits<int64_t>::max())));
+  kernel.assume(
+      IrBuilder::leExpr(
+          IrBuilder::mulExpr(
+              IrBuilder::mulExpr(capped_area, depth), padded_width),
+          IrBuilder::create<Val>(std::numeric_limits<int64_t>::max())));
 
   auto* divisor = IrBuilder::ceilDivExpr(padded_width, index(2));
   auto* predicate = IrBuilder::ltExpr(
       IrBuilder::divExpr(IrBuilder::divExpr(numerator, divisor), depth),
-      IrBuilder::mulExpr(IrBuilder::minExpr(five, a), IrBuilder::minExpr(four, b)));
+      IrBuilder::mulExpr(
+          IrBuilder::minExpr(five, a), IrBuilder::minExpr(four, b)));
   std::list<VarInfo> variables{{a}, {b}, {depth}, {width}, {numerator}};
   auto* comparison = dynamic_cast<BinaryOp*>(
       simplifyExpr(
