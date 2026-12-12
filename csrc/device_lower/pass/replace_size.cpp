@@ -182,6 +182,11 @@ void recordInputSizeEqualities(kir::Kernel* kernel) {
       if (extent->dtype() != DataType::Index || extent->isA<NamedScalar>()) {
         continue;
       }
+      if (extent->isConst()) {
+        // Constant input extents are already checked by input binding.
+        kernel->assumeEqual(logicalSize(tensor, axis), extent);
+        continue;
+      }
       const auto [it, inserted] = first_axis.try_emplace(extent, tensor, axis);
       if (!inserted) {
         const auto& [other_tensor, other_axis] = it->second;
