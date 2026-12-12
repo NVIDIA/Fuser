@@ -1801,9 +1801,7 @@ bool isNonZero(Val* value, const Context& context) {
   if (value->value().hasValue() && (bool)(value->value() != 0)) {
     return true;
   }
-  const auto domain =
-      dependsOnNarrowedInput(value) ? SignDomain::Emitted : SignDomain::Logical;
-  if (isPositive(value, context, domain)) {
+  if (isPositive(value, context)) {
     return true;
   }
   if (auto fop = toFlattenedMul(value->definition())) {
@@ -2082,11 +2080,31 @@ bool isNarrowingCast(Val* value) {
        dataTypeSizeBit(from) > dataTypeSizeBit(to));
 }
 
+bool isImplicitlyNarrowed(Val* value) {
+  if (resolveIndexDtype(value->dtype(), value->container()) !=
+      DataType::Int32) {
+    return false;
+  }
+  const auto* definition = value->definition();
+  return definition != nullptr && definition->isOneOf<BinaryOp, FOp>() &&
+      std::ranges::any_of(definition->inputs(), [&](Val* operand) {
+           const auto dtype =
+               resolveIndexDtype(operand->dtype(), operand->container());
+           return isIntegralType(dtype) &&
+               (dataTypeSizeBit(dtype) > 32 ||
+                (isUnsignedIntegralType(dtype) &&
+                 dataTypeSizeBit(dtype) == 32) ||
+                (dtype == DataType::Int32 && operand->isConst() &&
+                 !emitsSignedInteger(operand, dtype)));
+         });
+}
+
 bool dependsOnNarrowedInput(Val* value) {
   if (!value->container()->isA<kir::Kernel>() || !value->isScalar()) {
     return false;
   }
-  if (isNarrowedInput(value) || isNarrowingCast(value)) {
+  if (isNarrowedInput(value) || isNarrowingCast(value) ||
+      isImplicitlyNarrowed(value)) {
     return true;
   }
   const auto* definition = value->definition();
@@ -2335,7 +2353,7 @@ std::optional<int64_t> constantBound(
 }
 
 bool isPositive(Val* value, const Context& context, SignDomain domain) {
-  if (domain == SignDomain::Emitted) {
+  if (domain == SignDomain::Emitted || dependsOnNarrowedInput(value)) {
     const auto lower = constantBound(
         value, /*upper=*/false, context, {.use_inherited_ordering = false});
     return lower && *lower > 0;
@@ -2348,14 +2366,14 @@ bool isPositive(Val* value, const Context& context, SignDomain domain) {
 }
 
 bool isNonNegative(Val* value, const Context& context, SignDomain domain) {
-  const bool emitted = domain == SignDomain::Emitted;
+  const bool packed = dependsOnNarrowedInput(value);
+  const bool emitted = domain == SignDomain::Emitted || packed;
   if (!emitted) {
     if (auto lower = declaredBound(value, false, context);
         lower && *lower >= 0) {
       return true;
     }
   }
-  const bool packed = emitted && dependsOnNarrowedInput(value);
   if (!packed) {
     auto* zero = IrBuilder::create<Val>(0L, value->getDataType());
     if (greaterEqual(value, zero, context)) {
@@ -2616,7 +2634,7 @@ bool narrowedInputsAreExact(Val* value, const Context& context) {
     return lower && *lower >= std::numeric_limits<int32_t>::min() && upper &&
         *upper <= std::numeric_limits<int32_t>::max();
   }
-  if (isNarrowingCast(value)) {
+  if (isNarrowingCast(value) || isImplicitlyNarrowed(value)) {
     return false;
   }
   const auto* definition = value->definition();

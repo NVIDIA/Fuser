@@ -1697,6 +1697,8 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulChecksFixedInt32InputPacking) {
       IrBuilder::geExpr(numerator, kernel.zeroVal(DataType::Int32))};
   kernel.assumePositive(divisor);
   EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->sameAs(predicate));
+  auto* absolute = IrBuilder::absExpr(divisor);
+  EXPECT_TRUE(simplifyExpr(absolute)->sameAs(absolute));
 
   kernel.assume(
       IrBuilder::leExpr(divisor, IrBuilder::create<Val>(64L, DataType::Int32)));
