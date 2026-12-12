@@ -1725,8 +1725,9 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
   auto* rows = "T0.logical_size[0]"_;
   auto* columns = "T0.logical_size[1]"_;
   auto* linear_index = IrBuilder::create<Val>(DataType::Index);
-  auto* padded_rows = IrBuilder::addExpr(
-      rows, IrBuilder::create<Val>(8L, DataType::Index));
+  auto* four = IrBuilder::create<Val>(4L, DataType::Index);
+  auto* padded_rows =
+      IrBuilder::addExpr(IrBuilder::addExpr(rows, four), four);
   kernel.assumePositive(rows);
   kernel.assumePositive(columns);
   kernel.assume(IrBuilder::leExpr(
@@ -1750,6 +1751,81 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
 
   auto* unsafe = predicate(9);
   EXPECT_TRUE(simplifyExpr(unsafe, {}, assumptions)->sameAs(unsafe));
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsNormalizedVolumeBound) {
+  for (auto cap : {int64_t{1} << 30, std::numeric_limits<int64_t>::max()}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+    FusionGuard guard(&kernel);
+    const auto index = [](int64_t value) {
+      return IrBuilder::create<Val>(value, DataType::Index);
+    };
+    auto* size = "T0.logical_size[0]"_;
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    auto* four = index(4);
+    auto* width = IrBuilder::addExpr(size, index(1536));
+    auto* resized_width = IrBuilder::addExpr(
+        IrBuilder::subExpr(width, index(768)), index(768));
+    auto* volume = IrBuilder::mulExpr(
+        IrBuilder::mulExpr(four, resized_width), index(64));
+    kernel.assumePositive(size);
+    kernel.assume(IrBuilder::leExpr(volume, IrBuilder::create<Val>(cap)));
+
+    auto* predicate = IrBuilder::ltExpr(
+        IrBuilder::divExpr(numerator, IrBuilder::ceilDivExpr(width, four)),
+        index(256));
+    auto* result = simplifyExpr(
+        predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
+    if (cap == (int64_t{1} << 30)) {
+      auto* comparison = dynamic_cast<BinaryOp*>(result->definition());
+      ASSERT_NE(comparison, nullptr);
+      EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+      EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+    } else {
+      EXPECT_TRUE(result->sameAs(predicate));
+    }
+  }
+}
+
+TEST_F(ExprSimplifierTest, PredicateDivToMulMatchesReorderedMinFactors) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int);
+  FusionGuard guard(&kernel);
+  auto* a = "T0.logical_size[0]"_;
+  auto* b = "T0.logical_size[1]"_;
+  auto* depth = "T0.logical_size[2]"_;
+  auto* width = "T0.logical_size[3]"_;
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  const auto index = [](int64_t value) {
+    return IrBuilder::create<Val>(value, DataType::Index);
+  };
+  auto* five = index(5);
+  auto* four = index(4);
+  auto* padded_width = IrBuilder::addExpr(width, index(12));
+  auto* capped_area =
+      IrBuilder::mulExpr(IrBuilder::minExpr(a, five), IrBuilder::minExpr(b, four));
+  kernel.assumePositive(a);
+  kernel.assumePositive(b);
+  kernel.assumePositive(depth);
+  kernel.assumePositive(width);
+  kernel.assume(IrBuilder::leExpr(
+      IrBuilder::mulExpr(
+          IrBuilder::mulExpr(capped_area, depth), padded_width),
+      IrBuilder::create<Val>(std::numeric_limits<int64_t>::max())));
+
+  auto* divisor = IrBuilder::ceilDivExpr(padded_width, index(2));
+  auto* predicate = IrBuilder::ltExpr(
+      IrBuilder::divExpr(IrBuilder::divExpr(numerator, divisor), depth),
+      IrBuilder::mulExpr(IrBuilder::minExpr(five, a), IrBuilder::minExpr(four, b)));
+  std::list<VarInfo> variables{{a}, {b}, {depth}, {width}, {numerator}};
+  auto* comparison = dynamic_cast<BinaryOp*>(
+      simplifyExpr(
+          predicate,
+          variables,
+          {IrBuilder::geExpr(numerator, kernel.zeroVal())})
+          ->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
 }
 
 TEST_F(ExprSimplifierTest, PredicateDivToMulChecksFixedInt32InputPacking) {
