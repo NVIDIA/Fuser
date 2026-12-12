@@ -1684,6 +1684,41 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsPackedProductBounds) {
   }
 }
 
+TEST(ExprSimplifierCpuTest, ProvesNonnegativeQuotientWithPackedProductDivisor) {
+  Fusion fusion;
+  kir::Kernel kernel(&fusion, DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* a = "T0.logical_size[0]"_;
+  auto* b = "T0.logical_size[1]"_;
+  auto* denominator = IrBuilder::mulExpr(a, b);
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* zero = kernel.zeroVal();
+  auto* quotient = IrBuilder::divExpr(numerator, denominator);
+  auto* ceiling = IrBuilder::ceilDivExpr(numerator, denominator);
+  auto* remainder = IrBuilder::modExpr(numerator, denominator);
+  const std::vector<Val*> assumptions{IrBuilder::geExpr(numerator, zero)};
+  kernel.assumePositive(a);
+  kernel.assumePositive(b);
+
+  for (auto* result : {quotient, ceiling, remainder}) {
+    auto* predicate = IrBuilder::geExpr(result, zero);
+    EXPECT_FALSE(simplifyExpr(predicate, {}, assumptions)->isTrue());
+  }
+
+  kernel.assume(
+      IrBuilder::leExpr(denominator, IrBuilder::create<Val>(64L)));
+  for (auto* result : {quotient, ceiling, remainder}) {
+    auto* predicate = IrBuilder::geExpr(result, zero);
+    EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->isTrue());
+    EXPECT_FALSE(simplifyExpr(predicate)->isTrue());
+  }
+  EXPECT_TRUE(simplifyExpr(
+                  IrBuilder::gtExpr(ceiling, zero),
+                  {},
+                  {IrBuilder::gtExpr(numerator, zero)})
+                  ->isTrue());
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulChecksFixedInt32InputPacking) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(IrBuilder::create<Val>(DataType::Int32));

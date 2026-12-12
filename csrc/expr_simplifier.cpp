@@ -2271,12 +2271,15 @@ std::optional<int64_t> constantBound(
     result = constantBound(unary->in(), upper, context, options);
   } else if (
       auto* binary = dynamic_cast<BinaryOp*>(value->definition());
-      binary != nullptr && binary->rhs()->isConst() &&
-      binary->rhs()->isIntegralScalar() &&
-      !isUnsignedIntegralType(binary->rhs()->dtype())) {
-    const auto divisor = binary->rhs()->value().as<int64_t>();
-    if (divisor > 0 &&
-        (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv) &&
+      binary != nullptr &&
+      (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv ||
+       op == BinaryOpType::Mod)) {
+    auto* denominator = binary->rhs();
+    const bool is_literal = denominator->isConst() &&
+        denominator->isIntegralScalar() &&
+        !isUnsignedIntegralType(denominator->dtype());
+    const auto divisor = is_literal ? denominator->value().as<int64_t>() : 0;
+    if (divisor > 0 && op != BinaryOpType::Mod &&
         // A mixed-width result can narrow when scalar hoisting stores it.
         (dtype != DataType::Int32 || emitsSignedInteger(value, dtype))) {
       result = constantBound(binary->lhs(), upper, context, options);
@@ -2287,6 +2290,18 @@ std::optional<int64_t> constantBound(
         *result = limit / divisor;
         if (op == BinaryOpType::CeilDiv && limit % divisor > 0) {
           ++*result;
+        }
+      }
+    } else if (!upper && emitted_arithmetic()) {
+      // With a positive divisor, a nonnegative numerator has a nonnegative
+      // quotient and remainder in the same signed width.
+      const auto numerator_lower =
+          constantBound(binary->lhs(), false, context, options);
+      if (numerator_lower && *numerator_lower >= 0) {
+        const auto divisor_lower =
+            constantBound(denominator, false, context, options);
+        if (divisor_lower && *divisor_lower > 0) {
+          result = op == BinaryOpType::CeilDiv && *numerator_lower > 0 ? 1 : 0;
         }
       }
     }
