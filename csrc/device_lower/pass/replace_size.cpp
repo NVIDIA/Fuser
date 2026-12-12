@@ -214,11 +214,6 @@ class TensorShapeAssumptions {
   void record(const std::vector<Val*>& shape, bool has_volume_bound = true) {
     std::vector<Val*> factors;
     for (auto* extent : shape) {
-      if (extent->dtype() != DataType::Index &&
-          extent->dtype() != DataType::Int &&
-          extent->dtype() != DataType::Int32) {
-        return;
-      }
       if (extent->isConstInt()) {
         const auto size = extent->evaluate().as<int64_t>();
         has_volume_bound &= size > 0;
