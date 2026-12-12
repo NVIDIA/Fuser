@@ -2535,6 +2535,61 @@ bool emitsSignedInteger(Val* value, DataType expected) {
   return false;
 }
 
+std::optional<int64_t> normalizedSignedLiteral(
+    Val* value,
+    const Context& context) {
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  if (dtype != DataType::Index && dtype != DataType::Int32 &&
+      dtype != DataType::Int) {
+    return std::nullopt;
+  }
+  auto* literal = context.normalizedOperand(value);
+  if (!literal->isConst() || !emitsSignedInteger(literal, dtype)) {
+    return std::nullopt;
+  }
+  return literal->value().as<int64_t>();
+}
+
+// A constant Float expression is useful for a shape proof only when the
+// host's double payload and CUDA's Float arithmetic give the same value.
+std::optional<double> exactFloatConstant(Val* value, const Context& context) {
+  if (value->dtype() != DataType::Float) {
+    return std::nullopt;
+  }
+  const auto exact = [](double number) -> std::optional<double> {
+    const auto magnitude = std::abs(number);
+    if (!std::isfinite(number) ||
+        magnitude > std::numeric_limits<float>::max() ||
+        (magnitude != 0 && magnitude < std::numeric_limits<float>::min()) ||
+        static_cast<float>(number) != number) {
+      return std::nullopt;
+    }
+    return number;
+  };
+  if (value->isConst()) {
+    return exact(value->value().as<double>());
+  }
+  const auto* definition = value->definition();
+  if (const auto* cast = dynamic_cast<const UnaryOp*>(definition);
+      cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast) {
+    const auto integer = normalizedSignedLiteral(cast->in(), context);
+    // First ensure the integer survives conversion to the proof's double.
+    constexpr auto limit = int64_t{1} << std::numeric_limits<double>::digits;
+    if (integer && *integer >= -limit && *integer <= limit) {
+      return exact(static_cast<double>(*integer));
+    }
+  } else if (const auto* mul = dynamic_cast<const BinaryOp*>(definition);
+             mul != nullptr && mul->getBinaryOpType() == BinaryOpType::Mul) {
+    const auto lhs = exactFloatConstant(mul->lhs(), context);
+    const auto rhs = exactFloatConstant(mul->rhs(), context);
+    if (lhs && rhs) {
+      // A double can represent the exact product of two Float operands.
+      return exact(*lhs * *rhs);
+    }
+  }
+  return std::nullopt;
+}
+
 // Canonicalize facts for comparison only. The resulting expressions are
 // never substituted into the kernel.
 Val* normalizeOperand(Val* value, const Context& context) {
@@ -2553,6 +2608,20 @@ Val* normalizeOperand(Val* value, const Context& context) {
   const auto constant = [&](int64_t number) {
     return IrBuilder::create<Val>(number, value->dtype());
   };
+  if (const auto* cast = dynamic_cast<const UnaryOp*>(definition);
+      cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast) {
+    auto number = normalizedSignedLiteral(cast->in(), context);
+    if (!number) {
+      const auto floating = exactFloatConstant(cast->in(), context);
+      // The upper endpoint is exclusive. INT64_MAX rounds up in double.
+      const auto limit = std::ldexp(1.0, dtype == DataType::Int ? 63 : 31);
+      if (floating && *floating >= -limit && *floating < limit) {
+        number = static_cast<int64_t>(*floating);
+      }
+    }
+    return number && *number >= -max && *number <= max ? constant(*number)
+                                                       : value;
+  }
   if (const auto* unary = dynamic_cast<const UnaryOp*>(definition);
       unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Neg) {
     auto* input = context.normalizedOperand(unary->in());
