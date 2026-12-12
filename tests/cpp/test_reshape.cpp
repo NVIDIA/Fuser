@@ -1244,7 +1244,7 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
   fusion.addInput(second);
   fusion.addOutput(add(first, second));
 
-  const auto check = [&](PrimDataType index_type, bool expected) {
+  const auto check = [&](PrimDataType index_type) {
     GpuLower lower(&fusion, {.index_type = index_type});
     auto* kernel = lower.run();
     FusionGuard kernel_guard(kernel);
@@ -1255,23 +1255,21 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
           PolymorphicValue(0L));
     };
     auto* equality = IrBuilder::eqExpr(raw_size(1), raw_size(0));
-    EXPECT_EQ(
-        std::ranges::any_of(
-            kernel->axioms(),
-            [&](Val* axiom) { return axiom->sameAs(equality); }),
-        expected);
-    EXPECT_EQ(simplifyExpr(equality)->isTrue(), expected);
+    EXPECT_TRUE(std::ranges::any_of(kernel->axioms(), [&](Val* axiom) {
+      return axiom->sameAs(equality);
+    }));
+    EXPECT_TRUE(simplifyExpr(equality)->isTrue());
   };
 
-  check(PrimDataType::Int, /*expected=*/true);
-  check(PrimDataType::Int32, /*expected=*/false);
+  check(PrimDataType::Int);
+  check(PrimDataType::Int32);
 
   EnableOptionsGuard::getCurOptions().set(EnableOption::HostIrJit);
-  check(PrimDataType::Int, /*expected=*/true);
-  check(PrimDataType::Int32, /*expected=*/false);
+  check(PrimDataType::Int);
+  check(PrimDataType::Int32);
 }
 
-TEST_F(ReshapeTest, OutputVolumeUsesNativeIndexWidth) {
+TEST_F(ReshapeTest, LogicalShapeAssumptions) {
   EnableOptionsGuard enable_options;
   EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
   Fusion fusion;
@@ -1280,28 +1278,45 @@ TEST_F(ReshapeTest, OutputVolumeUsesNativeIndexWidth) {
   fusion.addInput(input);
   fusion.addOutput(cos(sin(input)));
 
-  const auto check_bounds = [](kir::Kernel* kernel, bool expected) {
-    FusionGuard kernel_guard(kernel);
-    const auto& axes =
-        kernel->outputs().front()->as<TensorView>()->getLogicalDomain();
-    auto* volume = IrBuilder::mulExpr(
-        IrBuilder::mulExpr(axes.at(0)->extent(), axes.at(1)->extent()),
-        axes.at(2)->extent());
-    auto* max = IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
-    for (auto* bound :
-         {IrBuilder::leExpr(kernel->zeroVal(), volume),
-          IrBuilder::leExpr(volume, max)}) {
-      EXPECT_EQ(
-          std::ranges::any_of(
-              kernel->axioms(),
-              [&](Val* axiom) { return axiom->sameAs(bound); }),
-          expected);
-    }
-  };
+  const auto check_bounds =
+      [](kir::Kernel* kernel, bool local_shape, bool automatic_index32) {
+        FusionGuard kernel_guard(kernel);
+        const auto has_axiom = [&](Val* condition) {
+          return std::ranges::any_of(kernel->axioms(), [&](Val* axiom) {
+            return axiom->sameAs(condition);
+          });
+        };
+        const auto& axes =
+            kernel->outputs().front()->as<TensorView>()->getLogicalDomain();
+        for (auto* axis : axes) {
+          EXPECT_EQ(
+              has_axiom(IrBuilder::leExpr(kernel->oneVal(), axis->extent())),
+              local_shape);
+        }
+        auto* volume = IrBuilder::mulExpr(
+            IrBuilder::mulExpr(axes.at(0)->extent(), axes.at(1)->extent()),
+            axes.at(2)->extent());
+        auto* max_int64 =
+            IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
+        auto* max_dense_index32 =
+            IrBuilder::create<Val>(KernelIndexTypeCompute::maxInt32Index() + 1);
+        EXPECT_EQ(has_axiom(IrBuilder::leExpr(volume, max_int64)), local_shape);
+        EXPECT_EQ(
+            has_axiom(IrBuilder::leExpr(volume, max_dense_index32)),
+            automatic_index32);
+      };
 
   for (auto index_type : {PrimDataType::Int, PrimDataType::Int32}) {
     GpuLower lowered(&fusion, {.index_type = index_type});
-    check_bounds(lowered.kernel(), index_type == PrimDataType::Int);
+    check_bounds(lowered.kernel(), true, false);
+  }
+
+  {
+    kir::Kernel kernel(&fusion, PrimDataType::Int32);
+    FusionGuard kernel_guard(&kernel);
+    recordAutomaticIndex32ShapeAssumptions(&kernel);
+    replaceSymbolicSizes(&kernel);
+    check_bounds(&kernel, true, true);
   }
 
   for (auto parallel_type :
@@ -1313,7 +1328,7 @@ TEST_F(ReshapeTest, OutputVolumeUsesNativeIndexWidth) {
         kernel.outputs().front()->definition()->input(0)->as<TensorView>();
     intermediate->axis(0)->parallelize(parallel_type);
     replaceSymbolicSizes(&kernel);
-    check_bounds(&kernel, parallel_type == ParallelType::Serial);
+    check_bounds(&kernel, parallel_type == ParallelType::Serial, false);
   }
 }
 
