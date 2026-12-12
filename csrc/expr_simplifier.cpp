@@ -9,20 +9,26 @@
 
 #include <debug.h>
 #include <device_lower/pass/magic_zero.h>
+#include <disjoint_set.h>
 #include <ir/all_nodes.h>
 #include <ir/builder.h>
 #include <ir/cloner.h>
 #include <ir/iostream.h>
 #include <ir/utils.h>
+#include <kernel.h>
 #include <options.h>
 #include "base.h"
 
+#include <c10/util/ScopeExit.h>
+
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <numeric>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -160,6 +166,21 @@ namespace assoc_comm {
 Val* flatten(Val* value);
 } // namespace assoc_comm
 
+class Context;
+
+enum class ProofOperandDomain { Emitted, Mathematical };
+
+namespace prove {
+Val* normalizeOperand(
+    Val* value,
+    const Context& context,
+    ProofOperandDomain domain);
+DataType resolveIndexDtype(DataType dtype, const Fusion* fusion);
+bool isNarrowedInput(Val* value);
+bool dependsOnNarrowedInput(Val* value);
+bool emitsSignedInteger(Val* value, DataType expected);
+} // namespace prove
+
 // An ordered mapping of variable -> VarInfo
 class Context {
  public:
@@ -182,59 +203,61 @@ class Context {
       var_order_.emplace_back(var);
       var_set_.emplace(var);
     }
-    // decompose a && b in assumptions as a and b
-    const auto& axioms = FusionGuard::getCurFusion()->axioms();
-    assumptions.insert(assumptions.end(), axioms.begin(), axioms.end());
-    while (!assumptions.empty()) {
-      auto back = assumptions.back();
-      assumptions.pop_back();
-      auto bop = dynamic_cast<BinaryOp*>(back->definition());
-      if (bop == nullptr ||
-          bop->getBinaryOpType() != BinaryOpType::LogicalAnd) {
-        assume(back);
-      } else {
-        assumptions.push_back(bop->lhs());
-        assumptions.push_back(bop->rhs());
-      }
-    }
-
+    assumeAll(FusionGuard::getCurFusion()->axioms(), false);
+    assumeAll(std::move(assumptions), true);
     validateConsistency();
   }
 
-  void validateConsistency() const {
-    // Check for obvious contradictions. Could have helped debugging #1572.
-    // Let me know if there's a subquadratic way to check this. `Val*` equality
-    // was't sufficient, so I had to call `sameAs` instead.
-    for (const auto& [a, b] : getKnownLessThan()) {
-      for (const auto& [x, y] : getKnownLessThan()) {
-        // a < b && b < a is impossible.
+  void validateConsistency() {
+    for (const auto& set : equalities_.disjointSets()) {
+      Val* literal = nullptr;
+      for (auto* member : *set) {
+        if (!member->isConst()) {
+          continue;
+        }
         NVF_ERROR(
-            !(x->sameAs(b) && y->sameAs(a)),
-            "Found two contradicting assumptions: ",
-            a->toString(),
-            " < ",
-            b->toString(),
+            literal == nullptr || literal->value() == member->value(),
+            "Found conflicting scalar equality assumptions: ",
+            literal == nullptr ? "" : literal->toString(),
             " and ",
-            x->toString(),
-            " < ",
-            y->toString(),
-            " both exist.");
+            member->toString());
+        literal = member;
       }
-
-      for (const auto& [x, y] : getKnownLessEqual()) {
-        // a < b && b <= a is impossible.
-        NVF_ERROR(
-            !(x->sameAs(b) && y->sameAs(a)),
-            "Found two contradicting assumptions: ",
-            a->toString(),
-            " <= ",
-            b->toString(),
-            " and ",
-            x->toString(),
-            " < ",
-            y->toString(),
-            " both exist.");
+      if (literal != nullptr) {
+        equality_literals_.emplace(set.get(), literal);
       }
+    }
+    // Inherited logical shape axioms and explicit device facts describe
+    // different values after Index32 packing. Do not compare those bounds.
+    const auto check = [&](const auto& less_than,
+                           const auto& less_equal,
+                           bool explicit_facts) {
+      for (const auto& [a, b] : less_than) {
+        if (!explicit_facts &&
+            (prove::dependsOnNarrowedInput(a) ||
+             prove::dependsOnNarrowedInput(b))) {
+          continue;
+        }
+        const auto check_reverse = [&](const auto& comparisons) {
+          for (const auto& [x, y] : comparisons) {
+            NVF_ERROR(
+                !(areEqual(x, b) && areEqual(y, a)),
+                "Found contradicting scalar assumptions involving ",
+                a->toString(),
+                " and ",
+                b->toString());
+          }
+        };
+        check_reverse(less_than);
+        check_reverse(less_equal);
+      }
+    };
+    check(less_than_, less_equal_, false);
+    if (std::ranges::any_of(explicit_less_than_, [](const auto& ordering) {
+          return prove::dependsOnNarrowedInput(ordering.first) ||
+              prove::dependsOnNarrowedInput(ordering.second);
+        })) {
+      check(explicit_less_than_, explicit_less_equal_, true);
     }
   }
 
@@ -262,29 +285,270 @@ class Context {
     return less_equal_;
   }
 
+  const std::vector<std::pair<Val*, Val*>>& getExplicitLessThan() const {
+    return explicit_less_than_;
+  }
+
+  const std::vector<std::pair<Val*, Val*>>& getExplicitLessEqual() const {
+    return explicit_less_equal_;
+  }
+
+  const std::vector<std::pair<Val*, Val*>>& getRawLessThan() const {
+    return raw_less_than_;
+  }
+
+  const std::vector<std::pair<Val*, Val*>>& getRawLessEqual() const {
+    return raw_less_equal_;
+  }
+
+  struct ProductUpperBound {
+    Val* product;
+    Val* upper;
+    bool evaluated;
+  };
+
+  const std::vector<ProductUpperBound>& getProductUpperBounds() const {
+    return product_upper_bounds_;
+  }
+
+  struct OrderedBound {
+    Val* lower;
+    Val* upper;
+    bool strict;
+  };
+
+  const std::vector<OrderedBound>& getBoundAxioms() const {
+    return bound_axioms_;
+  }
+
+  Val* normalizedOperand(
+      Val* value,
+      ProofOperandDomain domain = ProofOperandDomain::Emitted) const {
+    if (value->definition() == nullptr || !value->isIntegralScalar() ||
+        isUnsignedIntegralType(value->dtype())) {
+      return value;
+    }
+    auto& cache = domain == ProofOperandDomain::Mathematical
+        ? normalized_mathematical_operands_
+        : normalized_operands_;
+    if (const auto it = cache.find(value); it != cache.end()) {
+      return it->second;
+    }
+    auto* normalized = prove::normalizeOperand(value, *this, domain);
+    cache.emplace(value, normalized);
+    if (normalized != value) {
+      cache.emplace(normalized, normalized);
+    }
+    return normalized;
+  }
+
+  bool areEqual(Val* lhs, Val* rhs) const {
+    if (lhs->sameAs(rhs) ||
+        normalizedOperand(lhs)->sameAs(normalizedOperand(rhs))) {
+      return true;
+    }
+    const auto* lhs_set = equivalentValues(lhs);
+    return lhs_set != nullptr && lhs_set == equivalentValues(rhs);
+  }
+
+  const VectorOfUniqueEntries<Val*>* equivalentValues(Val* value) const {
+    if (equalities_.size() == 0) {
+      return nullptr;
+    }
+    const auto exact = equalities_.find(value);
+    if (exact != equalities_.end()) {
+      return exact->second.get();
+    }
+    const auto cached = equality_lookup_.find(value);
+    if (cached != equality_lookup_.end()) {
+      return cached->second;
+    }
+    auto* member = findEqualityOperand(value);
+    const auto* set =
+        member == nullptr ? nullptr : &equalities_.getDisjointSetOf(member);
+    equality_lookup_.emplace(value, set);
+    return set;
+  }
+
+  Val* equalConstant(Val* value) const {
+    const auto* set = equivalentValues(value);
+    if (set != nullptr) {
+      const auto literal = equality_literals_.find(set);
+      if (literal != equality_literals_.end()) {
+        return literal->second;
+      }
+    }
+    return value;
+  }
+
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_than_cache_;
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_equal_cache_;
+  mutable std::vector<std::pair<Val*, Val*>> active_less_than_;
+  mutable std::vector<std::pair<Val*, Val*>> active_less_equal_;
 
  private:
-  void assume(Val* a) {
+  static bool compatibleEqualityOperands(Val* lhs, Val* rhs) {
+    if (lhs->container() != rhs->container() || !lhs->isIntegralScalar() ||
+        !rhs->isIntegralScalar() || isUnsignedIntegralType(lhs->dtype()) ||
+        isUnsignedIntegralType(rhs->dtype())) {
+      return false;
+    }
+    const auto dtype = prove::resolveIndexDtype(lhs->dtype(), lhs->container());
+    if (dtype != prove::resolveIndexDtype(rhs->dtype(), rhs->container())) {
+      return false;
+    }
+    const auto fits = [&](Val* value) {
+      if (!value->isConst() || dtype == DataType::Int) {
+        return true;
+      }
+      // Unresolved Index can lower to 32 bits.
+      const auto bits = dtype == DataType::Index ? 32 : dataTypeSizeBit(dtype);
+      const auto max = (int64_t{1} << (bits - 1)) - 1;
+      const auto literal = value->value().as<int64_t>();
+      return literal >= -max - 1 && literal <= max;
+    };
+    return fits(lhs) && fits(rhs);
+  }
+
+  Val* findEqualityOperand(Val* value) const {
+    value = normalizedOperand(value);
+    const auto exact = equalities_.find(value);
+    if (exact != equalities_.end()) {
+      return value;
+    }
+    for (const auto& set : equalities_.disjointSets()) {
+      for (auto* member : *set) {
+        if (!compatibleEqualityOperands(value, member)) {
+          continue;
+        }
+        if (member->sameAs(value)) {
+          return member;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  void assumeEquality(Val* lhs, Val* rhs, bool explicit_fact) {
+    if (!compatibleEqualityOperands(lhs, rhs)) {
+      return;
+    }
+    const auto dtype = prove::resolveIndexDtype(lhs->dtype(), lhs->container());
+    if ((lhs->container()->isA<kir::Kernel>() || dtype == DataType::Index) &&
+        (!prove::emitsSignedInteger(lhs, dtype) ||
+         !prove::emitsSignedInteger(rhs, dtype))) {
+      return;
+    }
+    if (prove::dependsOnNarrowedInput(lhs) ||
+        prove::dependsOnNarrowedInput(rhs)) {
+      // Equal logical inputs narrow identically. Keep this class for
+      // logical facts: equality of the packed values alone is insufficient.
+      if (explicit_fact ||
+          !((prove::isNarrowedInput(lhs) &&
+             (prove::isNarrowedInput(rhs) || rhs->isConstInt())) ||
+            (prove::isNarrowedInput(rhs) && lhs->isConstInt()))) {
+        return;
+      }
+    }
+    const auto record = [&](Val* value) {
+      if (auto* member = findEqualityOperand(value)) {
+        return member;
+      }
+      return normalizedOperand(value);
+    };
+    auto* left_member = record(lhs);
+    auto* right_member = record(rhs);
+    equalities_.mapEntries(left_member, right_member);
+  }
+
+  void assumeAll(std::vector<Val*> assumptions, bool explicit_fact) {
+    // Decompose a && b into the two assumptions.
+    while (!assumptions.empty()) {
+      auto* value = assumptions.back();
+      assumptions.pop_back();
+      auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+      if (binary != nullptr &&
+          binary->getBinaryOpType() == BinaryOpType::LogicalAnd) {
+        assumptions.push_back(binary->lhs());
+        assumptions.push_back(binary->rhs());
+      } else {
+        assume(value, explicit_fact);
+      }
+    }
+  }
+
+  void assumeOrdered(Val* lhs, Val* rhs, bool strict, bool explicit_fact) {
+    const auto is_product = [](Val* operand) {
+      const auto* binary = dynamic_cast<BinaryOp*>(operand->definition());
+      return binary != nullptr &&
+          binary->getBinaryOpType() == BinaryOpType::Mul;
+    };
+    const auto domain = explicit_fact ? ProofOperandDomain::Emitted
+                                      : ProofOperandDomain::Mathematical;
+    auto* bound_lhs = normalizedOperand(lhs, domain);
+    auto* bound_rhs = normalizedOperand(rhs, domain);
+    if (!strict && is_product(lhs) && bound_rhs->isConst() &&
+        bound_rhs->isIntegralScalar()) {
+      product_upper_bounds_.push_back({bound_lhs, bound_rhs, explicit_fact});
+      if (!explicit_fact) {
+        // A mathematical product bound does not establish that its
+        // multiplication tree has already been evaluated in range.
+        return;
+      }
+    }
+    if (!explicit_fact && lhs->isIntegralScalar() && rhs->isIntegralScalar() &&
+        !isUnsignedIntegralType(lhs->dtype()) &&
+        !isUnsignedIntegralType(rhs->dtype()) &&
+        (bound_lhs->isConst() != bound_rhs->isConst())) {
+      // Logical facts apply to emitted values only when packing preserves
+      // the operands.
+      bound_axioms_.push_back({bound_lhs, bound_rhs, strict});
+    }
+    if (!explicit_fact &&
+        (prove::dependsOnNarrowedInput(lhs) ||
+         prove::dependsOnNarrowedInput(rhs))) {
+      return;
+    }
+    // Keep the comparison prover's working representation for operands
+    // outside the signed proof normalizer, including mixed-width expressions
+    // and arithmetic inside opaque operations.
+    auto& constraints = strict ? less_than_ : less_equal_;
+    auto* normalized_lhs = normalizedOperand(lhs);
+    auto* normalized_rhs = normalizedOperand(rhs);
+    constraints.emplace_back(
+        normalized_lhs == lhs ? assoc_comm::flatten(lhs) : normalized_lhs,
+        normalized_rhs == rhs ? assoc_comm::flatten(rhs) : normalized_rhs);
+    if (explicit_fact) {
+      auto& explicit_constraints =
+          strict ? explicit_less_than_ : explicit_less_equal_;
+      explicit_constraints.push_back(constraints.back());
+    }
+    if (explicit_fact && (is_product(lhs) || is_product(rhs))) {
+      auto& raw_constraints = strict ? raw_less_than_ : raw_less_equal_;
+      raw_constraints.emplace_back(lhs, rhs);
+    }
+  }
+
+  void assume(Val* a, bool explicit_fact) {
     auto def = a->definition();
     if (auto bop = dynamic_cast<BinaryOp*>(def)) {
       switch (bop->getBinaryOpType()) {
+        case BinaryOpType::Eq:
+          if (a->isABool()) {
+            assumeEquality(bop->lhs(), bop->rhs(), explicit_fact);
+          }
+          break;
         case BinaryOpType::LT:
-          less_than_.emplace_back(
-              assoc_comm::flatten(bop->lhs()), assoc_comm::flatten(bop->rhs()));
+          assumeOrdered(bop->lhs(), bop->rhs(), true, explicit_fact);
           break;
         case BinaryOpType::LE:
-          less_equal_.emplace_back(
-              assoc_comm::flatten(bop->lhs()), assoc_comm::flatten(bop->rhs()));
+          assumeOrdered(bop->lhs(), bop->rhs(), false, explicit_fact);
           break;
         case BinaryOpType::GT:
-          less_than_.emplace_back(
-              assoc_comm::flatten(bop->rhs()), assoc_comm::flatten(bop->lhs()));
+          assumeOrdered(bop->rhs(), bop->lhs(), true, explicit_fact);
           break;
         case BinaryOpType::GE:
-          less_equal_.emplace_back(
-              assoc_comm::flatten(bop->rhs()), assoc_comm::flatten(bop->lhs()));
+          assumeOrdered(bop->rhs(), bop->lhs(), false, explicit_fact);
           break;
         default:
           NVF_THROW("Unknown operator type ", bop->getBinaryOpType());
@@ -299,6 +563,19 @@ class Context {
   std::unordered_set<Val*> unrolled_loop_index_;
   std::vector<std::pair<Val*, Val*>> less_than_;
   std::vector<std::pair<Val*, Val*>> less_equal_;
+  std::vector<std::pair<Val*, Val*>> explicit_less_than_;
+  std::vector<std::pair<Val*, Val*>> explicit_less_equal_;
+  std::vector<std::pair<Val*, Val*>> raw_less_than_;
+  std::vector<std::pair<Val*, Val*>> raw_less_equal_;
+  std::vector<ProductUpperBound> product_upper_bounds_;
+  std::vector<OrderedBound> bound_axioms_;
+  DisjointSets<Val*> equalities_;
+  mutable std::unordered_map<Val*, Val*> normalized_operands_;
+  mutable std::unordered_map<Val*, Val*> normalized_mathematical_operands_;
+  std::unordered_map<const VectorOfUniqueEntries<Val*>*, Val*>
+      equality_literals_;
+  mutable std::unordered_map<Val*, const VectorOfUniqueEntries<Val*>*>
+      equality_lookup_;
 };
 
 namespace {
@@ -356,10 +633,31 @@ std::unordered_set<Val*> getSubexprDependency(
   return result;
 }
 
-// Apply `rule` to `value`, if `rule` returns a new `Val*` to replace `value`,
-// then return that new `Val*`, otherwise recursively goes down to its inputs.
-Val* recurseDown(Val* value, std::function<Val*(Val*)> rule) {
-  if (value->isOneOf<TensorView, kir::TensorIndex>()) {
+const std::string kPreservedProductGroups = "preserved_product_groups";
+
+std::vector<Val*>* preservedProductGroups(Fusion* fusion) {
+  if (!fusion->isA<kir::Kernel>() ||
+      !fusion->hasManaged(kPreservedProductGroups)) {
+    return nullptr;
+  }
+  return &fusion->getManaged<std::vector<Val*>>(kPreservedProductGroups);
+}
+
+bool hasPreservedProductGrouping(
+    Val* value,
+    const std::vector<Val*>* products) {
+  return products != nullptr &&
+      std::ranges::find(*products, value) != products->end();
+}
+
+// A rule that creates a replacement returns it without visiting the new
+// subtree. Later traversals see any newly preserved product groups.
+Val* recurseDown(
+    Val* value,
+    const std::function<Val*(Val*)>& rule,
+    const std::vector<Val*>* products) {
+  if (value->isOneOf<TensorView, kir::TensorIndex>() ||
+      hasPreservedProductGrouping(value, products)) {
     return value;
   }
   auto transformed = rule(value);
@@ -375,7 +673,7 @@ Val* recurseDown(Val* value, std::function<Val*(Val*)> rule) {
   std::vector<Val*> new_inputs;
   new_inputs.reserve(def->inputs().size());
   for (auto v : def->inputs()) {
-    new_inputs.emplace_back(recurseDown(v, rule));
+    new_inputs.emplace_back(recurseDown(v, rule, products));
     if (new_inputs.back() != v) {
       changed = true;
     }
@@ -390,6 +688,10 @@ Val* recurseDown(Val* value, std::function<Val*(Val*)> rule) {
   create_fn(
       def->container(), std::move(new_inputs), {output}, def->attributes());
   return output;
+}
+
+Val* recurseDown(Val* value, const std::function<Val*(Val*)>& rule) {
+  return recurseDown(value, rule, preservedProductGroups(value->container()));
 }
 
 inline RegisterType promoteRegisterType(RegisterType t1, RegisterType t2) {
@@ -1183,7 +1485,7 @@ Val* factorize(Val* x);
 // might not be able to get the desired result. Returns nullptr if not
 // divisible. Note that this function does symbolic term cancellation, it does
 // not require y to be non-zero.
-Val* divideFactorized(Val* x, Val* y) {
+Val* divideFactorized(Val* x, Val* y, const Context* context = nullptr) {
   auto x_factors = getConstAndSymbolicFactors(x);
   auto y_factors = getConstAndSymbolicFactors(y);
 
@@ -1202,8 +1504,9 @@ Val* divideFactorized(Val* x, Val* y) {
   std::vector<Val*> quotient_symbolic_factors;
 
   for (auto yf : y_factors.second) {
-    auto it = std::ranges::find_if(
-        x_factors.second, [yf](Val* v) { return v->sameAs(yf); });
+    auto it = std::ranges::find_if(x_factors.second, [&](Val* v) {
+      return context == nullptr ? v->sameAs(yf) : context->areEqual(v, yf);
+    });
     if (it == x_factors.second.end()) {
       // not divisible
       return nullptr;
@@ -1429,18 +1732,23 @@ bool greaterEqual(Val* x, Val* y, const Context& context) {
   return lessEqual(y, x, context);
 }
 
-bool isPositive(Val* value, const Context& context) {
-  auto zero = IrBuilder::create<Val>(0L, value->getDataType());
-  return greaterThan(value, zero, context);
-}
+enum class SignDomain { Logical, Emitted };
 
-bool isNonNegative(Val* value, const Context& context) {
-  auto zero = IrBuilder::create<Val>(0L, value->getDataType());
-  return greaterEqual(value, zero, context);
-}
+bool isPositive(
+    Val* value,
+    const Context& context,
+    SignDomain domain = SignDomain::Logical);
+
+bool isNonNegative(
+    Val* value,
+    const Context& context,
+    SignDomain domain = SignDomain::Logical);
 
 bool isNonNegativeHelper(Val* value, const Context& context) {
-  if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+  if (dependsOnNarrowedInput(value)) {
+    return isNonNegative(value, context, SignDomain::Emitted);
+  }
+  if (ir_utils::isTensorStride(value)) {
     return true;
   }
   if (auto fop = dynamic_cast<FOp*>(value->definition())) {
@@ -1463,12 +1771,12 @@ bool isNonNegativeHelper(Val* value, const Context& context) {
     }
   }
   for (const auto& [a, b] : context.getKnownLessThan()) {
-    if (a->isConst() && a->value() >= 0 && b->sameAs(value)) {
+    if (a->isConst() && a->value() >= 0 && context.areEqual(b, value)) {
       return true;
     }
   }
   for (const auto& [a, b] : context.getKnownLessEqual()) {
-    if (a->isConst() && a->value() >= 0 && b->sameAs(value)) {
+    if (a->isConst() && a->value() >= 0 && context.areEqual(b, value)) {
       return true;
     }
   }
@@ -1476,8 +1784,8 @@ bool isNonNegativeHelper(Val* value, const Context& context) {
 }
 
 bool isPositiveHelper(Val* value, const Context& context) {
-  if (ir_utils::isTensorSize(value)) {
-    return true;
+  if (dependsOnNarrowedInput(value)) {
+    return isPositive(value, context, SignDomain::Emitted);
   }
   if (auto fop = dynamic_cast<FOp*>(value->definition())) {
     auto op = fop->getOpType();
@@ -1508,7 +1816,7 @@ bool isPositiveHelper(Val* value, const Context& context) {
     }
   }
   for (const auto& [a, b] : context.getKnownLessThan()) {
-    if (a->isZero() && b->sameAs(value)) {
+    if (a->isZero() && context.areEqual(b, value)) {
       return true;
     }
   }
@@ -1516,7 +1824,7 @@ bool isPositiveHelper(Val* value, const Context& context) {
 }
 
 bool isNonZero(Val* value, const Context& context) {
-  value = foldConstants(value);
+  value = context.equalConstant(foldConstants(value));
   if (value->value().hasValue() && (bool)(value->value() != 0)) {
     return true;
   }
@@ -1536,25 +1844,43 @@ bool isNonZero(Val* value, const Context& context) {
 
 // Tries to prove that x is a multiple of y, that is, there exist an integer `k`
 // such that x = k*y
-bool isMultipleOf(Val* x, Val* y) {
+bool isMultipleOf(Val* x, Val* y, const Context& context) {
   auto lhs = sym_algebra::factorize(x);
   auto rhs = sym_algebra::factorize(y);
-  return sym_algebra::divideFactorized(lhs, rhs) != nullptr;
+  return sym_algebra::divideFactorized(lhs, rhs, &context) != nullptr;
 }
 
 bool hasCompatibleSign(Val* x, Val* y, const Context& context) {
   return isNonNegative(x, context) && isNonNegative(y, context);
 }
 
-#define CACHE_AND_RETURN_LT(value)                               \
-  context.less_than_cache_.emplace(std::make_pair(x, y), value); \
+// Recursive sign and transitivity queries can revisit a comparison, even
+// with a newly created constant on one side. Such a cycle proves nothing.
+bool isActiveComparison(
+    const std::vector<std::pair<Val*, Val*>>& active,
+    Val* x,
+    Val* y) {
+  return std::ranges::any_of(active, [&](const auto& query) {
+    return query.first->sameAs(x) && query.second->sameAs(y);
+  });
+}
+
+#define CACHE_AND_RETURN_LT(value)                    \
+  context.less_than_cache_.emplace(cache_key, value); \
   return value
 
 bool lessThan(Val* x, Val* y, const Context& context, int depth) {
-  auto cache_it = context.less_than_cache_.find({x, y});
-  if (cache_it != context.less_than_cache_.end()) {
-    return cache_it->second;
+  const auto cache_key = std::make_pair(x, y);
+  const auto cached = context.less_than_cache_.find(cache_key);
+  if (cached != context.less_than_cache_.end()) {
+    return cached->second;
   }
+  if (isActiveComparison(context.active_less_than_, x, y)) {
+    return false;
+  }
+  context.active_less_than_.push_back(cache_key);
+  const auto leave =
+      c10::make_scope_exit([&] { context.active_less_than_.pop_back(); });
   // Max recursion depth of 2 levels was tested to be sufficient transitivity
   // to address the test case in https://github.com/NVIDIA/Fuser/pull/1827. For
   // that test, I observed the following test CPU runtimes (average of ten
@@ -1575,14 +1901,17 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
     // incrementing, allowing infinite recursion.
     depth++;
   }
-  x = foldConstants(x);
-  y = foldConstants(y);
+  x = context.equalConstant(foldConstants(x));
+  y = context.equalConstant(foldConstants(y));
   if (x->value().hasValue() && y->value().hasValue()) {
     bool result = x->value() < y->value();
     CACHE_AND_RETURN_LT(result);
   }
   x = maybeUnwrapMagicZero(x);
   y = maybeUnwrapMagicZero(y);
+  if (context.areEqual(x, y)) {
+    CACHE_AND_RETURN_LT(false);
+  }
   if (x->isZero() && isPositiveHelper(y, context)) {
     CACHE_AND_RETURN_LT(true);
   }
@@ -1590,9 +1919,19 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
   if (auto bop = dynamic_cast<BinaryOp*>(x->definition());
       bop != nullptr && bop->getBinaryOpType() == BinaryOpType::Mod) {
     auto denominator = bop->rhs();
-    if (denominator->sameAs(y) && isValidDenominator(denominator, context) &&
-        isNonNegative(y, context)) {
+    if (context.areEqual(denominator, y) &&
+        isValidDenominator(denominator, context) &&
+        isNonNegative(y, context, SignDomain::Emitted)) {
       CACHE_AND_RETURN_LT(true);
+    }
+  }
+  // A checked multiplication can retain its original tree through the
+  // rewrite. Match a scoped ordering fact on that exact tree.
+  if (hasPreservedProductGrouping(y, preservedProductGroups(y->container()))) {
+    for (const auto& [a, b] : context.getRawLessThan()) {
+      if (context.areEqual(x, a) && y->sameAs(b)) {
+        CACHE_AND_RETURN_LT(true);
+      }
     }
   }
   // x <= a & a < b & b <= y  -->  x < y
@@ -1626,18 +1965,25 @@ bool lessThan(Val* x, Val* y, const Context& context, int depth) {
 
 #undef CACHE_AND_RETURN_LT
 
-#define CACHE_AND_RETURN_LE(value)                                \
-  context.less_equal_cache_.emplace(std::make_pair(x, y), value); \
+#define CACHE_AND_RETURN_LE(value)                     \
+  context.less_equal_cache_.emplace(cache_key, value); \
   return value
 
 bool lessEqual(Val* x, Val* y, const Context& context) {
-  auto cache_it = context.less_equal_cache_.find({x, y});
-  if (cache_it != context.less_equal_cache_.end()) {
-    return cache_it->second;
+  const auto cache_key = std::make_pair(x, y);
+  const auto cached = context.less_equal_cache_.find(cache_key);
+  if (cached != context.less_equal_cache_.end()) {
+    return cached->second;
   }
+  if (isActiveComparison(context.active_less_equal_, x, y)) {
+    return false;
+  }
+  context.active_less_equal_.push_back(cache_key);
+  const auto leave =
+      c10::make_scope_exit([&] { context.active_less_equal_.pop_back(); });
 
-  x = foldConstants(x);
-  y = foldConstants(y);
+  x = context.equalConstant(foldConstants(x));
+  y = context.equalConstant(foldConstants(y));
   if (x->value().hasValue() && y->value().hasValue()) {
     bool result = x->value() <= y->value();
     CACHE_AND_RETURN_LE(result);
@@ -1645,7 +1991,7 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
   x = maybeUnwrapMagicZero(x);
   y = maybeUnwrapMagicZero(y);
   // x == y -> x <= y
-  if (x->sameAs(y)) {
+  if (context.areEqual(x, y)) {
     CACHE_AND_RETURN_LE(true);
   }
   if (x->isZero() && isNonNegativeHelper(y, context)) {
@@ -1653,24 +1999,24 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
   }
   for (const auto& [a, b] : context.getKnownLessThan()) {
     // x < y  -->  x <= y
-    if (a->sameAs(x) && b->sameAs(y)) {
+    if (context.areEqual(a, x) && context.areEqual(b, y)) {
       CACHE_AND_RETURN_LE(true);
     }
   }
   for (const auto& [a, b] : context.getKnownLessEqual()) {
-    if (a->sameAs(x) && b->sameAs(y)) {
+    if (context.areEqual(a, x) && context.areEqual(b, y)) {
       CACHE_AND_RETURN_LE(true);
     }
   }
   for (const auto& [a, b] : context.getKnownLessThan()) {
     // x < b & b <= y  -->  x <= y
-    if (a->sameAs(x) && lessEqual(b, y, context)) {
+    if (context.areEqual(a, x) && lessEqual(b, y, context)) {
       CACHE_AND_RETURN_LE(true);
     }
   }
   for (const auto& [a, b] : context.getKnownLessEqual()) {
     // x <= b & b <= y  -->  x <= y
-    if (a->sameAs(x) && lessEqual(b, y, context)) {
+    if (context.areEqual(a, x) && lessEqual(b, y, context)) {
       CACHE_AND_RETURN_LE(true);
     }
   }
@@ -1686,7 +2032,7 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
     remaining_inputs.reserve(fop->inputs().size());
     bool found = false;
     for (auto inp : fop->inputs()) {
-      if (!found && x->sameAs(inp)) {
+      if (!found && context.areEqual(x, inp)) {
         found = true;
         continue;
       }
@@ -1710,7 +2056,7 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
     remaining_inputs.reserve(fop->inputs().size());
     bool found = false;
     for (auto inp : fop->inputs()) {
-      if (!found && y->sameAs(inp)) {
+      if (!found && context.areEqual(y, inp)) {
         found = true;
         continue;
       }
@@ -1732,6 +2078,1180 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
 }
 
 #undef CACHE_AND_RETURN_LE
+
+DataType resolveIndexDtype(DataType dtype, const Fusion* fusion) {
+  if (dtype == DataType::Index && fusion->isA<kir::Kernel>()) {
+    return fusion->as<kir::Kernel>()->indexType();
+  }
+  return dtype;
+}
+
+bool isNarrowedInput(Val* value) {
+  return value->container()->isA<kir::Kernel>() &&
+      resolveIndexDtype(value->dtype(), value->container()) ==
+      DataType::Int32 &&
+      (value->isFusionInput() || ir_utils::isTensorSize(value) ||
+       ir_utils::isTensorStride(value));
+}
+
+bool isNarrowingCast(Val* value) {
+  const auto* cast = dynamic_cast<const UnaryOp*>(value->definition());
+  if (cast == nullptr || cast->getUnaryOpType() != UnaryOpType::Cast ||
+      !cast->in()->isIntegralScalar()) {
+    return false;
+  }
+  const auto from = resolveIndexDtype(cast->in()->dtype(), value->container());
+  const auto to = resolveIndexDtype(value->dtype(), value->container());
+  return isIntegralType(to) &&
+      (isUnsignedIntegralType(from) != isUnsignedIntegralType(to) ||
+       dataTypeSizeBit(from) > dataTypeSizeBit(to));
+}
+
+bool isImplicitlyNarrowed(Val* value) {
+  if (resolveIndexDtype(value->dtype(), value->container()) !=
+      DataType::Int32) {
+    return false;
+  }
+  const auto* definition = value->definition();
+  return definition != nullptr && definition->isOneOf<BinaryOp, FOp>() &&
+      std::ranges::any_of(definition->inputs(), [&](Val* operand) {
+           const auto dtype =
+               resolveIndexDtype(operand->dtype(), operand->container());
+           return isIntegralType(dtype) &&
+               (dataTypeSizeBit(dtype) > 32 ||
+                (isUnsignedIntegralType(dtype) &&
+                 dataTypeSizeBit(dtype) == 32) ||
+                (dtype == DataType::Int32 && operand->isConst() &&
+                 !emitsSignedInteger(operand, dtype)));
+         });
+}
+
+bool dependsOnNarrowedInput(Val* value) {
+  if (!value->container()->isA<kir::Kernel>() || !value->isScalar()) {
+    return false;
+  }
+  if (isNarrowedInput(value) || isNarrowingCast(value) ||
+      isImplicitlyNarrowed(value)) {
+    return true;
+  }
+  const auto* definition = value->definition();
+  return definition != nullptr &&
+      std::ranges::any_of(definition->inputs(), dependsOnNarrowedInput);
+}
+
+// Prove the range of lhs * rhs by dividing the bounds before folding the
+// product. The interval contains zero, so truncation rounds the lower bound
+// up and the upper bound down, for either sign of rhs.
+bool isProductInRange(
+    Val* lhs,
+    Val* rhs,
+    DataType dtype,
+    const Context& context) {
+  const auto divisor = static_cast<int64_t>(rhs->value());
+  dtype = resolveIndexDtype(dtype, lhs->container());
+  if (dtype == DataType::Index) {
+    // Before lowering, the kernel can still select 32-bit indexing.
+    dtype = DataType::Int32;
+  }
+  const auto bits = dataTypeSizeBit(dtype);
+  const bool is_unsigned = isUnsignedIntegralType(dtype);
+  const auto magnitude_bits = bits - (is_unsigned ? 0 : 1);
+  const auto max = bits == 64 ? std::numeric_limits<int64_t>::max()
+                              : (int64_t{1} << magnitude_bits) - 1;
+  // Folded integer constants use int64_t. Later simplification may take
+  // the absolute value of a divisor or negate a predicate term.
+  const auto signed_min = bits == 64 ? -max : -max - 1;
+  const auto min = is_unsigned ? 0 : signed_min;
+  if (is_unsigned) {
+    // Integer folding stores constants as int64_t. A negative payload in
+    // an unsigned constant can denote a large positive divisor in codegen.
+    const auto multiplicand = lhs->value().as<int64_t>();
+    if (multiplicand < min || multiplicand > max || divisor < min ||
+        divisor > max) {
+      return false;
+    }
+  }
+  if (divisor == 0) {
+    return true;
+  }
+  const auto lower = divisor > 0 ? min / divisor : max / divisor;
+  const auto upper = divisor > 0 ? max / divisor : min / divisor;
+  return greaterEqual(lhs, IrBuilder::create<Val>(lower), context) &&
+      lessEqual(lhs, IrBuilder::create<Val>(upper), context);
+}
+
+struct ConstantBoundOptions {
+  bool use_equivalent_bounds = true;
+  bool use_inherited_ordering = true;
+};
+
+std::optional<int64_t> declaredBound(
+    Val* value,
+    bool upper,
+    const Context& context);
+bool narrowedInputsAreExact(Val* value, const Context& context);
+std::optional<int64_t> productFactorUpperBound(
+    Val* value,
+    const Context& context,
+    SignDomain domain);
+
+std::optional<BinaryOpType> arithmeticOp(const Expr* definition) {
+  if (auto* binary = dynamic_cast<const BinaryOp*>(definition)) {
+    return binary->getBinaryOpType();
+  }
+  if (auto* flattened = dynamic_cast<const FOp*>(definition)) {
+    return flattened->getOpType();
+  }
+  return std::nullopt;
+}
+
+std::optional<int64_t> inclusiveBound(int64_t value, bool upper, bool strict) {
+  if (!strict) {
+    return value;
+  }
+  if (upper && value > std::numeric_limits<int64_t>::min()) {
+    return value - 1;
+  }
+  if (!upper && value < std::numeric_limits<int64_t>::max()) {
+    return value + 1;
+  }
+  return std::nullopt;
+}
+
+// Find an inclusive bound in the value's arithmetic width.
+std::optional<int64_t> constantBound(
+    Val* value,
+    bool upper,
+    const Context& context,
+    ConstantBoundOptions options = {}) {
+  if (auto* literal = context.equalConstant(value); literal->isConst()) {
+    return literal->value().as<int64_t>();
+  }
+  std::optional<int64_t> result;
+  const auto* definition = value->definition();
+  const auto op = arithmeticOp(definition);
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  const auto emitted_arithmetic = [&] {
+    return (dtype == DataType::Int32 || dtype == DataType::Int) &&
+        emitsSignedInteger(value, dtype);
+  };
+  if (isNarrowedInput(value)) {
+    // Inputs are packed as signed int32_t even when the supplying logical
+    // value is not representable in that type.
+    result = upper ? std::numeric_limits<int32_t>::max()
+                   : std::numeric_limits<int32_t>::min();
+  } else if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+    result = upper ? std::numeric_limits<int64_t>::max() : 0;
+  } else if (
+      (op == BinaryOpType::Min || op == BinaryOpType::Max) &&
+      emitted_arithmetic()) {
+    const bool is_min = op == BinaryOpType::Min;
+    // One upper bound suffices for min and one lower bound for max.
+    // In the opposite direction every operand needs a bound.
+    const bool needs_all_bounds = is_min != upper;
+    for (auto* input : definition->inputs()) {
+      const auto bound = constantBound(input, upper, context, options);
+      if (!bound) {
+        if (needs_all_bounds) {
+          result.reset();
+          break;
+        }
+        continue;
+      }
+      if (!result) {
+        result = bound;
+        continue;
+      }
+      result = is_min ? std::min(*result, *bound) : std::max(*result, *bound);
+    }
+  } else if (op == BinaryOpType::Add && emitted_arithmetic()) {
+    result = 0;
+    for (auto* input : definition->inputs()) {
+      const auto bound = constantBound(input, upper, context, options);
+      if (!bound ||
+          (*bound > 0 &&
+           *result > std::numeric_limits<int64_t>::max() - *bound) ||
+          (*bound < 0 &&
+           *result < std::numeric_limits<int64_t>::min() - *bound)) {
+        result.reset();
+        break;
+      }
+      *result += *bound;
+    }
+  } else if (op == BinaryOpType::Mul && !upper && emitted_arithmetic()) {
+    // A defined product is nonnegative when each factor is nonnegative.
+    // A positive lower bound only needs each factor to be at least one.
+    result = 1;
+    for (auto* input : definition->inputs()) {
+      const auto bound = constantBound(input, false, context, options);
+      if (!bound || *bound < 0) {
+        result.reset();
+        break;
+      }
+      result = std::min(*result, *bound);
+    }
+  } else if (
+      auto* unary = dynamic_cast<UnaryOp*>(value->definition());
+      unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
+      value->dtype() == DataType::Int && unary->in()->isIntegralScalar() &&
+      !isUnsignedIntegralType(unary->in()->dtype())) {
+    result = constantBound(unary->in(), upper, context, options);
+  } else if (
+      auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+      binary != nullptr &&
+      (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv ||
+       op == BinaryOpType::Mod)) {
+    auto* denominator = binary->rhs();
+    const bool is_literal = denominator->isConst() &&
+        denominator->isIntegralScalar() &&
+        !isUnsignedIntegralType(denominator->dtype());
+    const auto divisor = is_literal ? denominator->value().as<int64_t>() : 0;
+    if (divisor > 0 && op != BinaryOpType::Mod &&
+        // A mixed-width result can narrow when scalar hoisting stores it.
+        (dtype != DataType::Int32 || emitsSignedInteger(value, dtype))) {
+      result = constantBound(binary->lhs(), upper, context, options);
+      if (result) {
+        // Division by a positive constant is monotone. The mathematical
+        // ceiling is the truncated quotient plus one for a positive remainder.
+        const auto limit = *result;
+        *result = limit / divisor;
+        if (op == BinaryOpType::CeilDiv && limit % divisor > 0) {
+          ++*result;
+        }
+      }
+    } else if (!upper && emitted_arithmetic()) {
+      // With a positive divisor, a nonnegative numerator has a nonnegative
+      // quotient and remainder in the same signed width.
+      const auto numerator_lower =
+          constantBound(binary->lhs(), false, context, options);
+      if (numerator_lower && *numerator_lower >= 0) {
+        const auto divisor_lower =
+            constantBound(denominator, false, context, options);
+        if (divisor_lower && *divisor_lower > 0) {
+          result = op == BinaryOpType::CeilDiv && *numerator_lower > 0 ? 1 : 0;
+        }
+      }
+    }
+  }
+  // Inherited axioms may refer to inputs before narrowing. Check those
+  // bounds separately after establishing that the operands are representable.
+  const bool packed = dependsOnNarrowedInput(value);
+  const auto update = [&](const auto& comparisons, bool strict) {
+    for (const auto& [a, b] : comparisons) {
+      auto* subject = upper ? a : b;
+      Val* bound = upper ? b : a;
+      if (!bound->isConst() || !bound->isIntegralScalar() ||
+          isUnsignedIntegralType(bound->dtype()) ||
+          !context.areEqual(subject, value)) {
+        continue;
+      }
+      const auto limit =
+          inclusiveBound(bound->value().as<int64_t>(), upper, strict);
+      if (limit && (!result || (upper ? *limit < *result : *limit > *result))) {
+        result = limit;
+      }
+    }
+  };
+  const bool explicit_only = packed || !options.use_inherited_ordering;
+  update(
+      explicit_only ? context.getExplicitLessEqual()
+                    : context.getKnownLessEqual(),
+      false);
+  update(
+      explicit_only ? context.getExplicitLessThan()
+                    : context.getKnownLessThan(),
+      true);
+  const auto improve = [&](std::optional<int64_t> bound) {
+    if (bound && (!result || (upper ? *bound < *result : *bound > *result))) {
+      result = bound;
+    }
+  };
+  if (auto bound = declaredBound(value, upper, context);
+      bound && (!packed || narrowedInputsAreExact(value, context))) {
+    improve(bound);
+  }
+  if (upper && (!result || *result > 0)) {
+    improve(productFactorUpperBound(value, context, SignDomain::Emitted));
+  }
+  if (options.use_equivalent_bounds) {
+    if (const auto* equivalents = context.equivalentValues(value)) {
+      for (auto* equivalent : *equivalents) {
+        if (equivalent == value) {
+          continue;
+        }
+        // An equality can relate a value to an expression using that same
+        // value. Do not follow equivalence links again in the expression.
+        const auto bound = constantBound(
+            equivalent,
+            upper,
+            context,
+            {.use_equivalent_bounds = false,
+             .use_inherited_ordering = options.use_inherited_ordering});
+        improve(bound);
+      }
+    }
+  }
+  return result;
+}
+
+bool isPositive(Val* value, const Context& context, SignDomain domain) {
+  if (domain == SignDomain::Emitted || dependsOnNarrowedInput(value)) {
+    const auto lower = constantBound(
+        value, /*upper=*/false, context, {.use_inherited_ordering = false});
+    return lower && *lower > 0;
+  }
+  if (auto lower = declaredBound(value, false, context); lower && *lower > 0) {
+    return true;
+  }
+  auto* zero = IrBuilder::create<Val>(0L, value->getDataType());
+  return greaterThan(value, zero, context);
+}
+
+bool isNonNegative(Val* value, const Context& context, SignDomain domain) {
+  const bool packed = dependsOnNarrowedInput(value);
+  const bool emitted = domain == SignDomain::Emitted || packed;
+  if (!emitted) {
+    if (auto lower = declaredBound(value, false, context);
+        lower && *lower >= 0) {
+      return true;
+    }
+  }
+  if (!packed) {
+    auto* zero = IrBuilder::create<Val>(0L, value->getDataType());
+    if (greaterEqual(value, zero, context)) {
+      return true;
+    }
+  }
+  if (!emitted) {
+    return false;
+  }
+
+  // The emitted sign must account for the narrowing of tensor metadata.
+  const auto lower = constantBound(value, /*upper=*/false, context);
+  return lower && *lower >= 0;
+}
+
+// A product over two integer intervals reaches its extrema at their endpoints.
+bool isPredicateProductInRange(
+    Val* lhs,
+    Val* rhs,
+    DataType dtype,
+    const Context& context) {
+  const auto lhs_lower = constantBound(lhs, false, context);
+  const auto lhs_upper = constantBound(lhs, true, context);
+  const auto rhs_lower = constantBound(rhs, false, context);
+  const auto rhs_upper = constantBound(rhs, true, context);
+  if (!lhs_lower || !lhs_upper || *lhs_upper < *lhs_lower || !rhs_lower ||
+      !rhs_upper || *rhs_upper < *rhs_lower) {
+    return false;
+  }
+
+  for (const auto& rhs_bound : {rhs_lower, rhs_upper}) {
+    auto* multiplier = IrBuilder::create<Val>(*rhs_bound);
+    for (const auto& lhs_bound : {lhs_lower, lhs_upper}) {
+      if (!isProductInRange(
+              IrBuilder::create<Val>(*lhs_bound), multiplier, dtype, context)) {
+        return false;
+      }
+    }
+  }
+  // Folding the signed 32-bit minimum would emit a wider integer token.
+  if ((dtype == DataType::Int32 || dtype == DataType::Index) &&
+      lhs->isConst() && rhs->isConst() &&
+      *lhs_lower * *rhs_lower == std::numeric_limits<int32_t>::min()) {
+    return false;
+  }
+  return true;
+}
+
+// Bound every partial product after reassociation. A zero factor contributes
+// one to the magnitude so it cannot hide overflow in an earlier product.
+bool arePartialProductsInRange(
+    std::span<Val* const> factors,
+    DataType dtype,
+    const Context& context) {
+  const int64_t max = dtype == DataType::Int
+      ? std::numeric_limits<int64_t>::max()
+      : std::numeric_limits<int32_t>::max();
+  int64_t magnitude_product = 1;
+  for (auto* factor : factors) {
+    const auto lower = constantBound(factor, false, context);
+    const auto upper = constantBound(factor, true, context);
+    const auto limit = max / magnitude_product;
+    if (!lower || !upper || *upper < *lower || *lower < -limit ||
+        *upper > limit) {
+      return false;
+    }
+    // The lower bound fits in [-limit, limit], so its negation is safe.
+    magnitude_product *= std::max({int64_t{1}, -*lower, *upper});
+  }
+  return true;
+}
+
+// Check which scalar expressions codegen emits in a given signed width.
+// An inline operation can promote its operands independently of the Val dtype.
+bool emitsSignedInteger(Val* value, DataType expected) {
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  if (dtype != expected) {
+    return false;
+  }
+  if (const auto* named = dynamic_cast<NamedScalar*>(value)) {
+    if (!value->container()->isA<kir::Kernel>()) {
+      return false;
+    }
+    // Codegen casts CUDA indices and dimensions to the kernel's index type.
+    // The runtime declares the magic zero variable as int in either mode.
+    if (isMagicZero(value)) {
+      return expected == DataType::Int32;
+    }
+    return expected == value->kernel()->indexType() &&
+        (named->getParallelIndex().has_value() ||
+         named->getParallelDim().has_value());
+  }
+  if (value->isConst()) {
+    const auto literal = value->value().as<int64_t>();
+    // An integer literal's token must fit before the unary minus is applied.
+    const auto max = dtype == DataType::Index || dtype == DataType::Int32
+        ? std::numeric_limits<int32_t>::max()
+        : std::numeric_limits<int64_t>::max();
+    return literal >= -max && literal <= max;
+  }
+  auto* definition = value->definition();
+  if (definition == nullptr || ir_utils::isTensorSize(value) ||
+      ir_utils::isTensorStride(value)) {
+    return true;
+  }
+  if (auto* unary = dynamic_cast<UnaryOp*>(definition)) {
+    return unary->getUnaryOpType() == UnaryOpType::Cast ||
+        (unary->getUnaryOpType() == UnaryOpType::Neg &&
+         emitsSignedInteger(unary->in(), expected));
+  }
+  if (auto* flattened = dynamic_cast<FOp*>(definition)) {
+    const auto op = flattened->getOpType();
+    if (op == BinaryOpType::Add || op == BinaryOpType::Mul ||
+        op == BinaryOpType::Min || op == BinaryOpType::Max) {
+      return std::ranges::all_of(flattened->inputs(), [&](Val* input) {
+        return emitsSignedInteger(input, expected);
+      });
+    }
+  }
+  if (auto* binary = dynamic_cast<BinaryOp*>(definition)) {
+    const auto op = binary->getBinaryOpType();
+    if (op == BinaryOpType::Add || op == BinaryOpType::Sub ||
+        op == BinaryOpType::Mul || op == BinaryOpType::Div ||
+        op == BinaryOpType::Mod || op == BinaryOpType::CeilDiv ||
+        op == BinaryOpType::Min || op == BinaryOpType::Max) {
+      return emitsSignedInteger(binary->lhs(), expected) &&
+          emitsSignedInteger(binary->rhs(), expected);
+    }
+  }
+  return false;
+}
+
+std::optional<int64_t> normalizedSignedLiteral(
+    Val* value,
+    const Context& context) {
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  if (dtype != DataType::Index && dtype != DataType::Int32 &&
+      dtype != DataType::Int) {
+    return std::nullopt;
+  }
+  auto* literal = context.normalizedOperand(value);
+  if (!literal->isConst() || !emitsSignedInteger(literal, dtype)) {
+    return std::nullopt;
+  }
+  return literal->value().as<int64_t>();
+}
+
+// A constant Float expression is useful for a shape proof only when the
+// host's double payload and CUDA's Float arithmetic give the same value.
+std::optional<double> exactFloatConstant(Val* value, const Context& context) {
+  if (value->dtype() != DataType::Float) {
+    return std::nullopt;
+  }
+  const auto exact = [](double number) -> std::optional<double> {
+    const auto magnitude = std::abs(number);
+    if (!std::isfinite(number) ||
+        magnitude > std::numeric_limits<float>::max() ||
+        (magnitude != 0 && magnitude < std::numeric_limits<float>::min()) ||
+        static_cast<float>(number) != number) {
+      return std::nullopt;
+    }
+    return number;
+  };
+  if (value->isConst()) {
+    return exact(value->value().as<double>());
+  }
+  const auto* definition = value->definition();
+  if (const auto* cast = dynamic_cast<const UnaryOp*>(definition);
+      cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast) {
+    const auto integer = normalizedSignedLiteral(cast->in(), context);
+    // First ensure the integer survives conversion to the proof's double.
+    constexpr auto limit = int64_t{1} << std::numeric_limits<double>::digits;
+    if (integer && *integer >= -limit && *integer <= limit) {
+      return exact(static_cast<double>(*integer));
+    }
+  } else if (const auto* mul = dynamic_cast<const BinaryOp*>(definition);
+             mul != nullptr && mul->getBinaryOpType() == BinaryOpType::Mul) {
+    const auto lhs = exactFloatConstant(mul->lhs(), context);
+    const auto rhs = exactFloatConstant(mul->rhs(), context);
+    if (lhs && rhs) {
+      // A double can represent the exact product of two Float operands.
+      return exact(*lhs * *rhs);
+    }
+  }
+  return std::nullopt;
+}
+
+// Canonicalize facts for comparison only. The resulting expressions are
+// never substituted into the kernel.
+Val* normalizeOperand(
+    Val* value,
+    const Context& context,
+    ProofOperandDomain domain) {
+  const auto* definition = value->definition();
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  if ((dtype != DataType::Index && dtype != DataType::Int32 &&
+       dtype != DataType::Int) ||
+      (domain == ProofOperandDomain::Emitted &&
+       !emitsSignedInteger(value, dtype))) {
+    return value;
+  }
+  // Unresolved Index must still permit Index32 lowering. Keep the magnitude
+  // of new literals representable before a unary minus is applied.
+  const auto max = dtype == DataType::Int
+      ? std::numeric_limits<int64_t>::max()
+      : std::numeric_limits<int32_t>::max();
+  const auto constant = [&](int64_t number) {
+    return IrBuilder::create<Val>(number, value->dtype());
+  };
+  const auto normalize_input = [&](Val* input) -> Val* {
+    if (domain == ProofOperandDomain::Emitted) {
+      return context.normalizedOperand(input);
+    }
+    // In a mathematical axiom a representable constant has the same value
+    // in either signed width. Keep the emitted form's type checks separate.
+    if (resolveIndexDtype(input->dtype(), value->container()) != dtype) {
+      const auto number = normalizedSignedLiteral(input, context);
+      return number && *number >= -max && *number <= max ? constant(*number)
+                                                         : nullptr;
+    }
+    auto* normalized = context.normalizedOperand(input, domain);
+    return emitsSignedInteger(normalized, dtype) ? normalized : nullptr;
+  };
+  if (const auto* cast = dynamic_cast<const UnaryOp*>(definition);
+      cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast) {
+    auto number = normalizedSignedLiteral(cast->in(), context);
+    if (!number) {
+      const auto floating = exactFloatConstant(cast->in(), context);
+      // The upper endpoint is exclusive. INT64_MAX rounds up in double.
+      const auto limit = std::ldexp(1.0, dtype == DataType::Int ? 63 : 31);
+      if (floating && *floating >= -limit && *floating < limit) {
+        number = static_cast<int64_t>(*floating);
+      }
+    }
+    return number && *number >= -max && *number <= max ? constant(*number)
+                                                       : value;
+  }
+  if (const auto* unary = dynamic_cast<const UnaryOp*>(definition);
+      unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Neg) {
+    auto* input = normalize_input(unary->in());
+    if (input == nullptr) {
+      return value;
+    }
+    if (input->isConst() && input->value().as<int64_t>() >= -max &&
+        input->value().as<int64_t>() <= max) {
+      return constant(-input->value().as<int64_t>());
+    }
+    return input == unary->in() ? value : IrBuilder::negExpr(input);
+  }
+  const auto op = arithmeticOp(definition);
+  if (!op) {
+    return value;
+  }
+  if (*op == BinaryOpType::Div || *op == BinaryOpType::Mod ||
+      *op == BinaryOpType::CeilDiv) {
+    auto* lhs = normalize_input(definition->input(0));
+    auto* rhs = normalize_input(definition->input(1));
+    if (lhs == nullptr || rhs == nullptr) {
+      return value;
+    }
+    // Keep CeilDiv in the canonical expression so structural matching does
+    // not change how its original signed operands are evaluated.
+    if (*op != BinaryOpType::CeilDiv && lhs->isConst() && rhs->isConst()) {
+      const auto n = lhs->value().as<int64_t>();
+      const auto d = rhs->value().as<int64_t>();
+      if (n >= -max && n <= max && d > 0 && d <= max) {
+        return constant(*op == BinaryOpType::Mod ? n % d : n / d);
+      }
+    }
+    if (lhs == definition->input(0) && rhs == definition->input(1)) {
+      return value;
+    }
+    auto* result = IrBuilder::create<Val>(value->dtype());
+    IrBuilder::create<BinaryOp>(*op, result, lhs, rhs);
+    return result;
+  }
+
+  const auto canonical_op = *op == BinaryOpType::Sub ? BinaryOpType::Add : *op;
+  if (canonical_op != BinaryOpType::Add &&
+      canonical_op != BinaryOpType::Mul &&
+      canonical_op != BinaryOpType::Min &&
+      canonical_op != BinaryOpType::Max) {
+    return value;
+  }
+  std::vector<Val*> operands;
+  int64_t offset = 0;
+  const auto collect = [&](const auto& self, Val* input, bool negate) -> bool {
+    // Preserve individual factors, even when the original tree grouped a
+    // subset of its literals. Projection can use each positive factor.
+    if (canonical_op == BinaryOpType::Mul &&
+        resolveIndexDtype(input->dtype(), value->container()) == dtype &&
+        arithmeticOp(input->definition()) == BinaryOpType::Mul) {
+      return std::ranges::all_of(input->definition()->inputs(), [&](Val* term) {
+        return self(self, term, false);
+      });
+    }
+    input = normalize_input(input);
+    if (input == nullptr) {
+      return false;
+    }
+    if (const auto* flattened = dynamic_cast<const FOp*>(input->definition());
+        flattened != nullptr && flattened->getOpType() == canonical_op) {
+      return std::ranges::all_of(flattened->inputs(), [&](Val* term) {
+        return self(self, term, negate);
+      });
+    }
+    if (canonical_op == BinaryOpType::Add && input->isConst()) {
+      const auto literal = input->value().as<int64_t>();
+      if (literal < -max || literal > max) {
+        return false;
+      }
+      const auto term = negate ? -literal : literal;
+      if ((term > 0 && offset > max - term) ||
+          (term < 0 && offset < -max - term)) {
+        return false;
+      }
+      offset += term;
+    } else if (negate) {
+      if (const auto* unary = dynamic_cast<const UnaryOp*>(input->definition());
+          unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Neg) {
+        return self(self, unary->in(), false);
+      }
+      operands.push_back(IrBuilder::negExpr(input));
+    } else {
+      operands.push_back(input);
+    }
+    return true;
+  };
+  for (const auto i : arange(definition->inputs().size())) {
+    if (!collect(
+            collect,
+            definition->input(i),
+            *op == BinaryOpType::Sub && i == 1)) {
+      return value;
+    }
+  }
+  if (canonical_op == BinaryOpType::Add && (offset != 0 || operands.empty())) {
+    operands.push_back(constant(offset));
+  }
+  if (operands.size() == 1 && operands.front()->dtype() == value->dtype()) {
+    return operands.front();
+  }
+  const auto all_literals =
+      std::ranges::all_of(operands, [](Val* term) { return term->isConst(); });
+  if (canonical_op == BinaryOpType::Mul && all_literals) {
+    // A constant product can be folded only if the original partial
+    // products fit. Flattening may hide an overflow next to a zero factor.
+    const auto evaluate = [&](const auto& self, Val* term)
+        -> std::optional<int64_t> {
+      if (arithmeticOp(term->definition()) != BinaryOpType::Mul ||
+          resolveIndexDtype(term->dtype(), value->container()) != dtype) {
+        auto* literal = normalize_input(term);
+        if (literal == nullptr || !literal->isConst()) {
+          return std::nullopt;
+        }
+        const auto number = literal->value().as<int64_t>();
+        if (number >= -max && number <= max) {
+          return number;
+        }
+        return std::nullopt;
+      }
+      int64_t product = 1;
+      for (auto* factor : term->definition()->inputs()) {
+        const auto number = self(self, factor);
+        if (!number ||
+            (*number != 0 && std::abs(product) > max / std::abs(*number))) {
+          return std::nullopt;
+        }
+        product *= *number;
+      }
+      return product;
+    };
+    if (const auto product = evaluate(evaluate, value)) {
+      return constant(*product);
+    }
+    return value;
+  }
+  if ((canonical_op == BinaryOpType::Min ||
+       canonical_op == BinaryOpType::Max) &&
+      all_literals) {
+    int64_t result = operands.front()->value().as<int64_t>();
+    for (auto* term : operands) {
+      const auto literal = term->value().as<int64_t>();
+      result = canonical_op == BinaryOpType::Min ? std::min(result, literal)
+                                                 : std::max(result, literal);
+    }
+    if (result >= -max && result <= max) {
+      return constant(result);
+    }
+  }
+  if (const auto* flattened = dynamic_cast<const FOp*>(definition);
+      flattened != nullptr && operands == flattened->inputs()) {
+    return value;
+  }
+  auto* result = IrBuilder::create<Val>(value->dtype());
+  IrBuilder::create<FOp>(canonical_op, result, std::move(operands));
+  return result;
+}
+
+// Known equalities can also match terms inside normalized operands.
+bool sameProductFactor(Val* lhs, Val* rhs, const Context& context) {
+  if (context.areEqual(lhs, rhs)) {
+    return true;
+  }
+  lhs = context.normalizedOperand(lhs);
+  rhs = context.normalizedOperand(rhs);
+  const auto* left = lhs->definition();
+  const auto* right = rhs->definition();
+  const auto dtype = resolveIndexDtype(lhs->dtype(), lhs->container());
+  const auto op = arithmeticOp(left);
+  if (!op || op != arithmeticOp(right) ||
+      !emitsSignedInteger(lhs, dtype) || !emitsSignedInteger(rhs, dtype) ||
+      left->inputs().size() != right->inputs().size()) {
+    return false;
+  }
+  const auto equal_operand = [&](Val* a, Val* b) {
+    return sameProductFactor(a, b, context);
+  };
+  if (left->isA<FOp>() && right->isA<FOp>()) {
+    return std::ranges::is_permutation(
+        left->inputs(), right->inputs(), equal_operand);
+  }
+  return std::ranges::equal(left->inputs(), right->inputs(), equal_operand);
+}
+
+void collectProductFactors(Val* value, std::vector<Val*>& factors) {
+  const auto* definition = value->definition();
+  if (arithmeticOp(definition) == BinaryOpType::Mul) {
+    for (auto* factor : definition->inputs()) {
+      collectProductFactors(factor, factors);
+    }
+  } else {
+    factors.push_back(value);
+  }
+}
+
+std::optional<int64_t> declaredBound(
+    Val* value,
+    bool upper,
+    const Context& context) {
+  std::optional<int64_t> result;
+  for (const auto& [lhs, rhs, strict] : context.getBoundAxioms()) {
+    auto* subject = upper ? lhs : rhs;
+    auto* bound = upper ? rhs : lhs;
+    if (!bound->isConstInt() || !sameProductFactor(subject, value, context)) {
+      continue;
+    }
+    const auto limit =
+        inclusiveBound(bound->evaluate().as<int64_t>(), upper, strict);
+    if (limit && (!result || (upper ? *limit < *result : *limit > *result))) {
+      result = limit;
+    }
+  }
+  return result;
+}
+
+std::optional<int64_t> logicalLowerBound(Val* value, const Context& context) {
+  auto* literal = context.equalConstant(value);
+  if (literal->isConstInt() && !isUnsignedIntegralType(literal->dtype())) {
+    return literal->evaluate().as<int64_t>();
+  }
+  if (auto lower = declaredBound(value, false, context)) {
+    return lower;
+  }
+  const auto* definition = value->definition();
+  if (arithmeticOp(definition) != BinaryOpType::Add) {
+    return std::nullopt;
+  }
+  // Every nonnegative addend is itself a lower bound on the sum.
+  int64_t lower = 0;
+  for (auto* addend : definition->inputs()) {
+    const auto bound = logicalLowerBound(addend, context);
+    if (!bound || *bound < 0) {
+      return std::nullopt;
+    }
+    lower = std::max(lower, *bound);
+  }
+  return lower;
+}
+
+// In a mathematical sum with nonnegative other terms, an addend is no
+// greater than the sum.
+bool isBoundedByLogicalSum(Val* sum, Val* value, const Context& context) {
+  if (sameProductFactor(sum, value, context)) {
+    return true;
+  }
+  const auto* definition = sum->definition();
+  if (arithmeticOp(definition) != BinaryOpType::Add) {
+    return false;
+  }
+  bool matched = false;
+  for (auto* operand : definition->inputs()) {
+    if (!matched && isBoundedByLogicalSum(operand, value, context)) {
+      matched = true;
+      continue;
+    }
+    const auto lower = logicalLowerBound(operand, context);
+    if (!lower || *lower < 0) {
+      return false;
+    }
+  }
+  return matched;
+}
+
+std::optional<int64_t> logicalUpperBound(Val* value, const Context& context) {
+  auto* literal = context.equalConstant(value);
+  if (literal->isConstInt() && !isUnsignedIntegralType(literal->dtype())) {
+    return literal->evaluate().as<int64_t>();
+  }
+  auto result = productFactorUpperBound(value, context, SignDomain::Logical);
+  for (const auto& [subject, bound, strict] : context.getBoundAxioms()) {
+    if (!bound->isConstInt() ||
+        !isBoundedByLogicalSum(subject, value, context)) {
+      continue;
+    }
+    const auto limit =
+        inclusiveBound(bound->evaluate().as<int64_t>(), true, strict);
+    if (limit && (!result || *limit < *result)) {
+      result = limit;
+    }
+  }
+  return result;
+}
+
+// A logical size bound applies to a packed input only when packing preserves
+// its value. A bound on a compound expression like min(size, 16) does not
+// establish that its operands fit.
+bool narrowedInputsAreExact(Val* value, const Context& context) {
+  if (!value->container()->isA<kir::Kernel>()) {
+    return true;
+  }
+  if (isNarrowedInput(value)) {
+    const auto lower = logicalLowerBound(value, context);
+    const auto upper = logicalUpperBound(value, context);
+    return lower && *lower >= std::numeric_limits<int32_t>::min() && upper &&
+        *upper <= std::numeric_limits<int32_t>::max();
+  }
+  if (isNarrowingCast(value) || isImplicitlyNarrowed(value)) {
+    return false;
+  }
+  const auto* definition = value->definition();
+  return definition == nullptr ||
+      std::ranges::all_of(definition->inputs(), [&](Val* input) {
+           return !input->isScalar() || narrowedInputsAreExact(input, context);
+         });
+}
+
+// Project a bound on a subproduct by dividing by positive lower bounds of
+// the omitted factors. This proof neither folds the product nor emits any
+// arithmetic.
+std::optional<int64_t> productFactorUpperBound(
+    Val* value,
+    const Context& context,
+    SignDomain domain) {
+  if (context.getProductUpperBounds().empty()) {
+    return std::nullopt;
+  }
+  std::optional<int64_t> result;
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  std::vector<Val*> query_factors;
+  collectProductFactors(context.normalizedOperand(value), query_factors);
+  for (const auto& [product, upper, evaluated] :
+       context.getProductUpperBounds()) {
+    if ((domain == SignDomain::Logical && evaluated) ||
+        isUnsignedIntegralType(upper->dtype()) ||
+        !emitsSignedInteger(product, dtype)) {
+      continue;
+    }
+    auto limit = upper->evaluate().as<int64_t>();
+    if (limit < 0) {
+      continue;
+    }
+    std::vector<Val*> factors;
+    collectProductFactors(product, factors);
+    if (query_factors.size() > factors.size()) {
+      continue;
+    }
+    std::vector<bool> matched(factors.size());
+    const auto matches_factor = [&](Val* query) {
+      for (const auto& [idx, factor] : enumerate(factors)) {
+        if (!matched[idx] &&
+            (domain == SignDomain::Logical && query_factors.size() == 1
+                 ? isBoundedByLogicalSum(factor, query, context)
+                 : sameProductFactor(factor, query, context))) {
+          matched[idx] = true;
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!std::ranges::all_of(query_factors, matches_factor) ||
+        (domain == SignDomain::Emitted && !evaluated &&
+         !narrowedInputsAreExact(value, context))) {
+      continue;
+    }
+    bool projected = true;
+    for (const auto& [idx, factor] : enumerate(factors)) {
+      if (matched[idx]) {
+        continue;
+      }
+      const bool use_emitted = domain == SignDomain::Emitted &&
+          (evaluated || narrowedInputsAreExact(factor, context));
+      const auto lower = use_emitted
+          ? constantBound(
+                factor, false, context, {.use_inherited_ordering = false})
+          : logicalLowerBound(factor, context);
+      if (!lower || *lower <= 0) {
+        projected = false;
+        break;
+      }
+      limit /= *lower;
+    }
+    if (projected && (!result || limit < *result)) {
+      result = limit;
+    }
+  }
+  return result;
+}
+
+// Keep a proved product in its original order through later simplifier passes.
+Val* preserveProduct(Val* product) {
+  auto* groups = preservedProductGroups(product->container());
+  if (groups == nullptr) {
+    product->container()->manage(kPreservedProductGroups, std::vector<Val*>{});
+    groups = preservedProductGroups(product->container());
+  }
+  for (auto* group : *groups) {
+    if (group->sameAs(product)) {
+      return group;
+    }
+  }
+  // The original witness may also be used in host launch calculation.
+  auto* multiply = product->definition()->as<BinaryOp>();
+  auto* grouped = IrBuilder::mulExpr(multiply->lhs(), multiply->rhs());
+  groups->push_back(grouped);
+  return grouped;
+}
+
+// Explicit assumptions can certify an evaluated product tree, including its
+// partial products in their original order.
+Val* productFromAssumptions(
+    std::span<Val* const> factors,
+    DataType dtype,
+    const Context& context) {
+  if (dtype != DataType::Int || factors.size() < 2 ||
+      !factors.front()->container()->isA<kir::Kernel>()) {
+    return nullptr;
+  }
+  const auto& comparisons = context.getRawLessEqual();
+  for (const auto& [product, upper] : comparisons) {
+    auto* multiply = dynamic_cast<BinaryOp*>(product->definition());
+    if (multiply == nullptr ||
+        multiply->getBinaryOpType() != BinaryOpType::Mul ||
+        !upper->isConstInt() || isUnsignedIntegralType(upper->dtype()) ||
+        upper->evaluate().as<int64_t>() < 0 ||
+        !emitsSignedInteger(product, dtype)) {
+      continue;
+    }
+    std::vector<Val*> unmatched;
+    collectProductFactors(product, unmatched);
+    if (unmatched.size() != factors.size()) {
+      continue;
+    }
+    for (auto* factor : factors) {
+      auto member = std::ranges::find_if(unmatched, [&](Val* raw) {
+        return sameProductFactor(raw, factor, context);
+      });
+      if (member == unmatched.end()) {
+        break;
+      }
+      unmatched.erase(member);
+    }
+    if (!unmatched.empty() ||
+        !std::ranges::any_of(comparisons, [&](const auto& lower) {
+          return lower.first->isZero() && lower.second->sameAs(product);
+        })) {
+      continue;
+    }
+    if (factors.size() == 2 && std::ranges::all_of(factors, [&](Val* factor) {
+          return emitsSignedInteger(factor, dtype) && !isFlattenedAdd(factor) &&
+              !isFlattenedMul(factor);
+        })) {
+      return maybeFlattenedOpOf(BinaryOpType::Mul, {factors[0], factors[1]});
+    }
+    return preserveProduct(product);
+  }
+  return nullptr;
+}
+
+// On defined evaluations, a widening cast or division by a positive
+// constant does not increase the magnitude of a factor and keeps zero.
+Val* boundedProductOperand(Val* factor) {
+  if (auto* unary = dynamic_cast<UnaryOp*>(factor->definition());
+      unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
+      factor->dtype() == DataType::Int &&
+      (emitsSignedInteger(unary->in(), DataType::Int32) ||
+       emitsSignedInteger(unary->in(), DataType::Int))) {
+    return unary->in();
+  }
+  if (auto* binary = dynamic_cast<BinaryOp*>(factor->definition());
+      binary != nullptr &&
+      (binary->getBinaryOpType() == BinaryOpType::Div ||
+       binary->getBinaryOpType() == BinaryOpType::CeilDiv) &&
+      binary->rhs()->isConstInt() &&
+      !isUnsignedIntegralType(binary->rhs()->dtype()) &&
+      binary->rhs()->evaluate().as<int64_t>() > 0) {
+    return binary->lhs();
+  }
+  return nullptr;
+}
+
+// Compare a nonnegative a + c (or a) to a + C using the same signed
+// arithmetic width, without constructing either sum.
+bool isBoundedByNonnegativeSum(
+    Val* value,
+    Val* reference,
+    DataType dtype,
+    const Context& context) {
+  reference = context.normalizedOperand(reference);
+  value = context.normalizedOperand(value);
+  const auto* sum = reference->definition();
+  if (arithmeticOp(sum) != BinaryOpType::Add || sum->inputs().size() != 2 ||
+      !emitsSignedInteger(value, dtype) ||
+      !emitsSignedInteger(reference, dtype)) {
+    return false;
+  }
+  const auto* value_sum = value->definition();
+  const bool compare_sums = arithmeticOp(value_sum) == BinaryOpType::Add &&
+      value_sum->inputs().size() == 2;
+  const auto bound = [&](Val* term, bool upper) {
+    return constantBound(
+        term, upper, context, {.use_inherited_ordering = false});
+  };
+
+  for (const auto i : arange(2)) {
+    auto* base = sum->input(i);
+    const auto reference_offset = bound(sum->input(1 - i), false);
+    if (!reference_offset || *reference_offset < 0) {
+      continue;
+    }
+    if (sameProductFactor(base, value, context)) {
+      return bound(value, false).value_or(-1) >= 0;
+    }
+    if (!compare_sums) {
+      continue;
+    }
+    for (const auto j : arange(2)) {
+      if (!sameProductFactor(base, value_sum->input(j), context)) {
+        continue;
+      }
+      auto* offset = value_sum->input(1 - j);
+      const auto offset_lower = bound(offset, false);
+      const auto offset_upper = bound(offset, true);
+      if (offset_lower && *offset_lower >= 0 && offset_upper &&
+          *offset_upper <= *reference_offset &&
+          bound(value, false).value_or(-1) >= 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// A product of nonnegative factors bounds products obtained by decreasing
+// factors or omitting factors of at least one. With any possibly zero factor,
+// a bound on the whole product only suffices for a single multiplication.
+bool isProductBoundedByNonnegativeProduct(
+    std::span<Val* const> factors,
+    std::span<Val* const> reference_factors,
+    DataType dtype,
+    const Context& context) {
+  if (factors.size() > reference_factors.size()) {
+    return false;
+  }
+  std::vector<bool> used(reference_factors.size(), false);
+  for (auto* factor : factors) {
+    bool matched = false;
+    for (auto* operand = factor; operand != nullptr && !matched;
+         operand = boundedProductOperand(operand)) {
+      for (const auto& [index, reference] : enumerate(reference_factors)) {
+        if (!used[index] &&
+            (sameProductFactor(reference, operand, context) ||
+             isBoundedByNonnegativeSum(operand, reference, dtype, context))) {
+          used[index] = true;
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      return false;
+    }
+  }
+
+  for (const auto& [index, reference] : enumerate(reference_factors)) {
+    const auto lower = constantBound(
+        reference, /*upper=*/false, context, {.use_inherited_ordering = false});
+    const auto required = factors.size() > 2 || !used[index] ? 1 : 0;
+    if (!lower || *lower < required) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool isProductBoundedByAxiom(
+    std::span<Val* const> factors,
+    DataType dtype,
+    const Context& context) {
+  const auto limit = dtype == DataType::Int
+      ? std::numeric_limits<int64_t>::max()
+      : std::numeric_limits<int32_t>::max();
+  for (const auto& [product, upper, evaluated] :
+       context.getProductUpperBounds()) {
+    if (isUnsignedIntegralType(upper->dtype()) ||
+        !emitsSignedInteger(product, dtype)) {
+      continue;
+    }
+    const auto bound = upper->evaluate().as<int64_t>();
+    if (bound < 0 || bound > limit) {
+      continue;
+    }
+    std::vector<Val*> reference_factors;
+    collectProductFactors(product, reference_factors);
+    if (!evaluated && !std::ranges::all_of(reference_factors, [&](Val* factor) {
+          return narrowedInputsAreExact(factor, context);
+        })) {
+      continue;
+    }
+    if (isProductBoundedByNonnegativeProduct(
+            factors, reference_factors, dtype, context)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 } // namespace prove
 
@@ -2054,7 +3574,7 @@ Val* eliminateTrivialPredicate(Val* value, const Context& context) {
   auto lhs = bop->lhs();
   auto rhs = bop->rhs();
   if (op == BinaryOpType::Eq) {
-    if (lhs->sameAs(rhs)) {
+    if (context.areEqual(lhs, rhs)) {
       return value->fusion()->trueVal();
     } else if (
         (lhs->isZero() && prove::isNonZero(rhs, context)) ||
@@ -2065,7 +3585,7 @@ Val* eliminateTrivialPredicate(Val* value, const Context& context) {
     if ((lhs->isZero() && prove::isNonZero(rhs, context)) ||
         (rhs->isZero() && prove::isNonZero(lhs, context))) {
       return value->fusion()->trueVal();
-    } else if (lhs->sameAs(rhs)) {
+    } else if (context.areEqual(lhs, rhs)) {
       return value->fusion()->falseVal();
     }
   } else if (op == BinaryOpType::GE) {
@@ -2096,6 +3616,105 @@ Val* eliminateTrivialPredicate(Val* value, const Context& context) {
   return value;
 }
 
+void appendPredicateFactors(Val* operand, std::vector<Val*>& factors) {
+  if (auto* mul = toFlattenedMul(operand->definition())) {
+    factors.insert(factors.end(), mul->inputs().begin(), mul->inputs().end());
+  } else {
+    factors.push_back(operand);
+  }
+}
+
+// Match (x % E) / d < D when the existing denominator E is exactly D * d
+// in the same signed arithmetic width.
+Val* matchingRemainderProduct(
+    Val* numerator,
+    Val* threshold,
+    Val* denominator,
+    const Context& context) {
+  auto* remainder = toDivModOp(numerator->definition());
+  if (remainder == nullptr ||
+      remainder->getBinaryOpType() != BinaryOpType::Mod ||
+      !numerator->container()->isA<kir::Kernel>()) {
+    return nullptr;
+  }
+  auto* product = remainder->rhs();
+  auto* flattened = toFlattenedMul(product->definition());
+  const auto dtype = prove::resolveIndexDtype(
+      promoteType(threshold->dtype(), denominator->dtype()),
+      numerator->container());
+  if (flattened == nullptr ||
+      (dtype != DataType::Int32 && dtype != DataType::Int) ||
+      !prove::emitsSignedInteger(product, dtype) ||
+      !prove::emitsSignedInteger(threshold, dtype) ||
+      !prove::emitsSignedInteger(denominator, dtype)) {
+    return nullptr;
+  }
+  std::vector<Val*> factors;
+  appendPredicateFactors(threshold, factors);
+  appendPredicateFactors(denominator, factors);
+  return std::ranges::is_permutation(
+             factors,
+             flattened->inputs(),
+             [&](Val* a, Val* b) { return context.areEqual(a, b); })
+      ? product
+      : nullptr;
+}
+
+Val* boundedPredicateProduct(
+    Val* threshold,
+    Val* denominator,
+    DataType dtype,
+    const Context& context) {
+  if (dtype != DataType::Int && dtype != DataType::Int32 &&
+      dtype != DataType::Index) {
+    return nullptr;
+  }
+  const bool grouped = isFlattenedMul(threshold) || isFlattenedMul(denominator);
+  const auto* products = preservedProductGroups(threshold->container());
+  bool checked_group = false;
+  std::vector<Val*> factors;
+  for (auto* operand : {threshold, denominator}) {
+    if (hasPreservedProductGrouping(operand, products)) {
+      checked_group = true;
+      prove::collectProductFactors(operand, factors);
+    } else {
+      appendPredicateFactors(operand, factors);
+    }
+  }
+  const bool preserve_grouping =
+      checked_group || std::ranges::any_of(factors, isFlattenedAdd);
+  const bool in_kernel = threshold->container()->isA<kir::Kernel>();
+  if ((preserve_grouping && !in_kernel) ||
+      std::ranges::any_of(factors, [&](Val* factor) {
+        return isFlattenedMul(factor) ||
+            !prove::emitsSignedInteger(factor, dtype);
+      })) {
+    return prove::productFromAssumptions(factors, dtype, context);
+  }
+  if (grouped && !preserve_grouping &&
+      prove::arePartialProductsInRange(factors, dtype, context)) {
+    return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
+  }
+  if (prove::isProductBoundedByAxiom(factors, dtype, context)) {
+    if ((factors.size() == 2 && !preserve_grouping) || !in_kernel) {
+      return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
+    }
+    // A proved bound on the product does not justify distributing a sum.
+    auto* product = IrBuilder::mulExpr(
+        assoc_comm::unflatten(threshold, context),
+        assoc_comm::unflatten(denominator, context));
+    return prove::preserveProduct(product);
+  }
+  return prove::productFromAssumptions(factors, dtype, context);
+}
+
+// Set all but the sign bit to test the packed value in signed Int32.
+Val* isPackedInt32Nonnegative(Val* value) {
+  auto* low_bits = IrBuilder::create<Val>(
+      int64_t{std::numeric_limits<int32_t>::max()}, DataType::Int32);
+  return IrBuilder::eqExpr(IrBuilder::bitwiseOrExpr(value, low_bits), low_bits);
+}
+
 // Apply Theorem 4.16 in doc/math/integer-division.md to convert
 // i / d < D into i < d * D
 Val* convertDivToMulInPredicate(Val* value, const Context& context) {
@@ -2117,15 +3736,109 @@ Val* convertDivToMulInPredicate(Val* value, const Context& context) {
   }
   auto numerator = bop->lhs();
   auto denominator = bop->rhs();
-  if (isValidDenominator(denominator, context) &&
-      prove::isNonNegative(numerator, context) &&
-      prove::isNonNegative(denominator, context)) {
-    auto new_rhs = maybeFlattenedOpOf(BinaryOpType::Mul, {rhs, denominator});
-    auto out = IrBuilder::create<Val>(DataType::Bool);
-    IrBuilder::create<BinaryOp>(BinaryOpType::LT, out, numerator, new_rhs);
-    return out;
+  const auto is_signed_integer = [](Val* factor) {
+    return factor->isIntegralScalar() &&
+        !isUnsignedIntegralType(factor->dtype());
+  };
+  if (!is_signed_integer(numerator) || !is_signed_integer(denominator) ||
+      !is_signed_integer(rhs)) {
+    return value;
   }
-  return value;
+  const auto product_dtype = promoteType(rhs->dtype(), denominator->dtype());
+  const auto dtype =
+      prove::resolveIndexDtype(product_dtype, value->container());
+  const bool in_kernel = value->container()->isA<kir::Kernel>();
+  const bool packed_numerator = prove::dependsOnNarrowedInput(numerator);
+  const bool packed_denominator = prove::dependsOnNarrowedInput(denominator);
+  if (in_kernel && (dtype == DataType::Int32 || dtype == DataType::Int) &&
+      (!prove::emitsSignedInteger(rhs, dtype) ||
+       !prove::emitsSignedInteger(denominator, dtype) ||
+       (dtype == DataType::Int32 && !prove::emitsSignedInteger(lhs, dtype)))) {
+    return value;
+  }
+  if ((packed_numerator || packed_denominator) && dtype == DataType::Int32 &&
+      !context.preserveError() && isValidDenominator(denominator, context) &&
+      matchingRemainderProduct(numerator, rhs, denominator, context) !=
+          nullptr) {
+    // When E = D*d, a defined (x % E) / d has magnitude strictly below
+    // |D|. The comparison is true exactly when the packed D is positive.
+    return isPackedInt32Nonnegative(rhs);
+  }
+  if (packed_denominator && context.preserveError()) {
+    const auto lower = prove::constantBound(denominator, false, context);
+    if (!lower || *lower <= 0) {
+      return value;
+    }
+  } else if (!isValidDenominator(denominator, context)) {
+    return value;
+  }
+  const auto* products = preservedProductGroups(rhs->container());
+  const bool grouped = isFlattenedMul(rhs) || isFlattenedMul(denominator) ||
+      hasPreservedProductGrouping(rhs, products) ||
+      hasPreservedProductGrouping(denominator, products) ||
+      isFlattenedAdd(rhs) || isFlattenedAdd(denominator);
+  const bool nonnegative_denominator =
+      prove::isNonNegative(denominator, context, prove::SignDomain::Emitted);
+  if (!prove::isNonNegative(numerator, context, prove::SignDomain::Emitted) ||
+      !nonnegative_denominator) {
+    const auto is_unflattened_group = [](Val* operand) {
+      const auto* binary = dynamic_cast<BinaryOp*>(operand->definition());
+      return binary != nullptr &&
+          (binary->getBinaryOpType() == BinaryOpType::Add ||
+           binary->getBinaryOpType() == BinaryOpType::Mul);
+    };
+    if (!in_kernel || (dtype != DataType::Int32 && dtype != DataType::Int) ||
+        grouped || is_unflattened_group(rhs) ||
+        is_unflattened_group(denominator)) {
+      return value;
+    }
+    if (nonnegative_denominator) {
+      if (packed_numerator || packed_denominator ||
+          prove::dependsOnNarrowedInput(rhs)) {
+        return value;
+      }
+    } else if (
+        dtype != DataType::Int32 || !packed_denominator ||
+        context.preserveError() || numerator->dtype() != product_dtype) {
+      return value;
+    }
+    // The signed-numerator identity requires a positive emitted threshold.
+    if (!prove::isPositive(rhs, context, prove::SignDomain::Emitted) ||
+        !prove::isPredicateProductInRange(rhs, denominator, dtype, context)) {
+      return value;
+    }
+    // For integer D > 0, trunc(i / d) < D iff the real quotient is < D.
+    // The sign of d determines the direction of the comparison.
+    auto* product = IrBuilder::mulExpr(rhs, denominator);
+    if (nonnegative_denominator) {
+      return IrBuilder::ltExpr(numerator, product);
+    }
+    // Choose the operands before comparing. A comparison in either arm
+    // could otherwise be folded using axioms about the unpacked extents.
+    auto* nonnegative = isPackedInt32Nonnegative(denominator);
+    return IrBuilder::ltExpr(
+        IrBuilder::whereExpr(nonnegative, numerator, product),
+        IrBuilder::whereExpr(nonnegative, product, numerator));
+  }
+  Val* new_rhs = nullptr;
+  if (!rhs->isOne() && !denominator->isOne() &&
+      (grouped ||
+       !prove::isPredicateProductInRange(rhs, denominator, dtype, context))) {
+    if (prove::isNonNegative(rhs, context, prove::SignDomain::Emitted)) {
+      // The original remainder already evaluates this exact product.
+      new_rhs = matchingRemainderProduct(numerator, rhs, denominator, context);
+    }
+    if (new_rhs == nullptr) {
+      new_rhs = boundedPredicateProduct(rhs, denominator, dtype, context);
+    }
+    if (new_rhs == nullptr) {
+      return value;
+    }
+  }
+  if (new_rhs == nullptr) {
+    new_rhs = maybeFlattenedOpOf(BinaryOpType::Mul, {rhs, denominator});
+  }
+  return IrBuilder::ltExpr(numerator, new_rhs);
 }
 
 // Apply rule L to replace x % y with 0 if x can be proved to be a multiple of y
@@ -2140,13 +3853,13 @@ Val* simplifyDivisibleDivMod(Val* value, const Context& context) {
     return value;
   }
   if (bop->getBinaryOpType() == BinaryOpType::Mod) {
-    if (prove::isMultipleOf(bop->lhs(), bop->rhs())) {
+    if (prove::isMultipleOf(bop->lhs(), bop->rhs(), context)) {
       return IrBuilder::create<Val>(0L, value->getDataType());
     }
   } else if (bop->getBinaryOpType() == BinaryOpType::Div) {
     auto lhs = sym_algebra::factorize(bop->lhs());
     auto rhs = sym_algebra::factorize(bop->rhs());
-    auto quotient = sym_algebra::divideFactorized(lhs, rhs);
+    auto quotient = sym_algebra::divideFactorized(lhs, rhs, &context);
     if (quotient != nullptr) {
       return quotient;
     }
@@ -2186,6 +3899,34 @@ Val* cancelDivMod(Val* value, const Context& context) {
         Val* lhs_lhs = lhs_def->lhs();
         Val* lhs_rhs = lhs_def->rhs();
         if (lhs_rhs->isConst() && rhs->isConst()) {
+          const auto numerator_dtype = lhs_lhs->dtype();
+          const auto inner_divisor_dtype = lhs_rhs->dtype();
+          const auto outer_divisor_dtype = rhs->dtype();
+          if ((isUnsignedIntegralType(numerator_dtype) ||
+               isUnsignedIntegralType(inner_divisor_dtype) ||
+               isUnsignedIntegralType(outer_divisor_dtype)) &&
+              (numerator_dtype != inner_divisor_dtype ||
+               numerator_dtype != outer_divisor_dtype)) {
+            // The outer division can convert the signed quotient to unsigned.
+            // Combining the divisors would convert the numerator instead.
+            return value;
+          }
+          auto dtype = promoteType(inner_divisor_dtype, outer_divisor_dtype);
+          if (isIntegralType(dtype) &&
+              !prove::isProductInRange(lhs_rhs, rhs, dtype, context)) {
+            return value;
+          }
+          const auto emitted_dtype =
+              prove::resolveIndexDtype(dtype, value->container());
+          // The emitted -2147483648 token has a wider positive operand of
+          // unary minus. Keep the original divisions if folding would
+          // change a signed 32-bit division's arithmetic width.
+          if ((emitted_dtype == DataType::Int32 ||
+               emitted_dtype == DataType::Index) &&
+              lhs_rhs->value().as<int64_t>() * rhs->value().as<int64_t>() ==
+                  std::numeric_limits<int32_t>::min()) {
+            return value;
+          }
           return IrBuilder::divExpr(
               lhs_lhs, SimplifyingIrBuilder::mulExpr(lhs_rhs, rhs));
         }
@@ -2226,7 +3967,7 @@ Val* distributeDivisibleDivMod(Val* value, const Context& context) {
   }
   for (auto i : arange(fop->inputs().size())) {
     Val* divisible_term = fop->input(i);
-    if (!prove::isMultipleOf(divisible_term, rhs)) {
+    if (!prove::isMultipleOf(divisible_term, rhs, context)) {
       continue;
     }
     std::vector<Val*> other_terms;

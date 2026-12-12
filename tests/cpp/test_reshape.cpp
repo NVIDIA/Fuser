@@ -13,14 +13,18 @@
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <c10/cuda/CUDAStream.h>
 
 #include "codegen.h"
 #include "device_lower/analysis/divisible_split.h"
 #include "device_lower/lower2device.h"
+#include "device_lower/pass/replace_size.h"
 #include "disjoint_set.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
+#include "expr_simplifier.h"
 #include "fusion.h"
 #include "fusion_segmenter.h"
 #include "ir/all_nodes.h"
@@ -1229,6 +1233,126 @@ TEST_F(ReshapeTest, ReshapeVectorize) {
   }
 }
 
+TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
+  EnableOptionsGuard enable_options;
+  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+  Fusion fusion;
+  FusionGuard guard(&fusion);
+  auto* first = makeContigTensor(1);
+  auto* second = makeContigTensor(1);
+  fusion.addInput(first);
+  fusion.addInput(second);
+  fusion.addOutput(add(first, second));
+
+  const auto check = [&](PrimDataType index_type) {
+    GpuLower lower(&fusion, {.index_type = index_type});
+    auto* kernel = lower.run();
+    FusionGuard kernel_guard(kernel);
+    const auto raw_size = [&](size_t input) {
+      auto* tv = kernel->inputs().at(input)->as<TensorView>();
+      return IrBuilder::getItemExpr(
+          IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
+          PolymorphicValue(0L));
+    };
+    auto* equality = IrBuilder::eqExpr(raw_size(1), raw_size(0));
+    EXPECT_TRUE(std::ranges::any_of(kernel->axioms(), [&](Val* axiom) {
+      return axiom->sameAs(equality);
+    }));
+    EXPECT_TRUE(simplifyExpr(equality)->isTrue());
+  };
+
+  check(PrimDataType::Int);
+  check(PrimDataType::Int32);
+
+  EnableOptionsGuard::getCurOptions().set(EnableOption::HostIrJit);
+  check(PrimDataType::Int);
+  check(PrimDataType::Int32);
+}
+
+TEST_F(ReshapeTest, LogicalShapeAssumptions) {
+  EnableOptionsGuard enable_options;
+  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+  Fusion fusion;
+  FusionGuard guard(&fusion);
+  auto* input = makeContigTensor(3);
+  fusion.addInput(input);
+  fusion.addOutput(cos(sin(input)));
+
+  const auto check_bounds =
+      [](kir::Kernel* kernel, bool local_shape, bool automatic_index32) {
+        FusionGuard kernel_guard(kernel);
+        const auto has_axiom = [&](Val* condition) {
+          return std::ranges::any_of(kernel->axioms(), [&](Val* axiom) {
+            return axiom->sameAs(condition);
+          });
+        };
+        const auto& axes =
+            kernel->outputs().front()->as<TensorView>()->getLogicalDomain();
+        for (auto* axis : axes) {
+          EXPECT_EQ(
+              has_axiom(IrBuilder::leExpr(kernel->oneVal(), axis->extent())),
+              local_shape);
+        }
+        auto* volume = IrBuilder::mulExpr(
+            IrBuilder::mulExpr(axes.at(0)->extent(), axes.at(1)->extent()),
+            axes.at(2)->extent());
+        auto* max_int64 =
+            IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
+        auto* max_dense_index32 =
+            IrBuilder::create<Val>(KernelIndexTypeCompute::maxInt32Index() + 1);
+        EXPECT_EQ(has_axiom(IrBuilder::leExpr(volume, max_int64)), local_shape);
+        EXPECT_EQ(
+            has_axiom(IrBuilder::leExpr(volume, max_dense_index32)),
+            automatic_index32);
+      };
+
+  for (auto index_type : {PrimDataType::Int, PrimDataType::Int32}) {
+    GpuLower lowered(&fusion, {.index_type = index_type});
+    check_bounds(lowered.kernel(), true, false);
+  }
+
+  {
+    kir::Kernel kernel(&fusion, PrimDataType::Int32);
+    FusionGuard kernel_guard(&kernel);
+    recordAutomaticIndex32ShapeAssumptions(&kernel);
+    replaceSymbolicSizes(&kernel);
+    check_bounds(&kernel, true, true);
+  }
+
+  for (auto parallel_type :
+       {ParallelType::Serial, ParallelType::DIDx, ParallelType::Stream}) {
+    kir::Kernel kernel(&fusion, PrimDataType::Int);
+    FusionGuard kernel_guard(&kernel);
+    // Before propagation, only the intermediate tensor has this annotation.
+    auto* intermediate =
+        kernel.outputs().front()->definition()->input(0)->as<TensorView>();
+    intermediate->axis(0)->parallelize(parallel_type);
+    replaceSymbolicSizes(&kernel);
+    check_bounds(&kernel, parallel_type == ParallelType::Serial, false);
+  }
+}
+
+TEST_F(ReshapeTest, AutomaticIndex32ShapeAssumptionsOnKernelReuse) {
+  auto fusion = std::make_unique<Fusion>();
+  FusionGuard guard(fusion.get());
+  auto* input = makeContigTensor(2);
+  fusion->addInput(input);
+  fusion->addOutput(sin(input));
+
+  const KernelArgumentHolder args(
+      at::ones({24, 32}, at::TensorOptions().device(at::kCUDA)));
+  FusionExecutorCache cache(std::move(fusion));
+  cache.runFusionWithInputs(args);
+  auto* runtime = cache.getMostRecentKernelRuntime();
+  ASSERT_EQ(runtime->getIndexType(), PrimDataType::Int32);
+  EXPECT_NE(runtime->getMaybeHeuristicsFor(args), nullptr);
+
+  // Across input IDs the forced-width path skips the automatic range
+  // selection, so matching index types alone cannot justify kernel reuse.
+  EXPECT_EQ(
+      runtime->getMaybeHeuristicsFor(args, PrimDataType::Int32), nullptr);
+}
+
 TEST_F(ReshapeTest, ExpandFlatten) {
 #ifdef FBCODE_CAFFE2
   GTEST_SKIP() << "Fails accuracy on V100 32gb";
@@ -1255,6 +1379,14 @@ TEST_F(ReshapeTest, ExpandFlatten) {
 
   testValidate(
       executor_cache.fusion(), cg_outputs, {input}, __LINE__, __FILE__);
+
+  // A zero-stride input exercises the last representable flattened extent
+  // without allocating storage for that logical dimension.
+  constexpr int64_t limit = std::numeric_limits<int64_t>::max() / 8;
+  auto storage = at::empty({1}, options);
+  auto empty = storage.as_strided({0, limit, 1}, {0, 0, 0});
+  auto empty_outputs = executor_cache.runFusionWithInputs({empty});
+  EXPECT_EQ(empty_outputs[0].as<at::Tensor>().numel(), 0);
 }
 
 TEST_F(ReshapeTest, IllegalReductionFlatten) {

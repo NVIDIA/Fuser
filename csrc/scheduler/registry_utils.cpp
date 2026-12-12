@@ -75,6 +75,10 @@ bool hasNonUniqueBcast(Fusion* fusion) {
   return false;
 }
 
+bool contributesToDenseIndex(const IterDomain* id) {
+  return !id->isReduction() && !id->isStride() && !id->isBroadcast();
+}
+
 namespace {
 // TODO: Deduplicate from compute_at.cpp
 std::deque<std::deque<TensorView*>> tvChains(
@@ -151,7 +155,7 @@ PrimDataType getTensorIndexType(TensorView* tv, ExpressionEvaluator& ee) {
   KernelIndexTypeCompute index_type_helper;
   for (auto i = tv->getLogicalDomain().size(); i > 0; --i) {
     auto id = tv->getLogicalDomain().at(i - 1);
-    if (id->isReduction() || id->isStride() || id->isBroadcast()) {
+    if (!contributesToDenseIndex(id)) {
       continue;
     }
 

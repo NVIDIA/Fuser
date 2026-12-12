@@ -29,6 +29,9 @@ class NVF_API HeuristicParams : public PolymorphicBase {
   CompileParams cparams;
   const SchedulerType scheduler_type;
 
+  // The automatic index selector checked this segment's dense extents.
+  bool has_automatic_index32_bounds = false;
+
   virtual std::string toString() const {
     std::stringstream ss;
     ss << "Heuristic Params (" << scheduler_type << ")";
