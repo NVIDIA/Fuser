@@ -2585,9 +2585,21 @@ std::optional<int64_t> logicalLowerBound(Val* value, const Context& context) {
   if (literal->isConstInt() && !isUnsignedIntegralType(literal->dtype())) {
     return literal->evaluate().as<int64_t>();
   }
-  auto lower = declaredBound(value, false, context);
-  if (!lower && ir_utils::isTensorSize(value)) {
-    lower = 0;
+  if (auto lower = declaredBound(value, false, context)) {
+    return lower;
+  }
+  const auto* definition = value->definition();
+  if (arithmeticOp(definition) != BinaryOpType::Add) {
+    return std::nullopt;
+  }
+  // Every nonnegative addend is itself a lower bound on the sum.
+  int64_t lower = 0;
+  for (auto* addend : definition->inputs()) {
+    const auto bound = logicalLowerBound(addend, context);
+    if (!bound || *bound < 0) {
+      return std::nullopt;
+    }
+    lower = std::max(lower, *bound);
   }
   return lower;
 }
