@@ -1719,6 +1719,39 @@ TEST(ExprSimplifierCpuTest, ProvesNonnegativeQuotientWithPackedProductDivisor) {
                   ->isTrue());
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* rows = "T0.logical_size[0]"_;
+  auto* columns = "T0.logical_size[1]"_;
+  auto* linear_index = IrBuilder::create<Val>(DataType::Index);
+  auto* padded_rows = IrBuilder::addExpr(
+      rows, IrBuilder::create<Val>(8L, DataType::Index));
+  kernel.assumePositive(rows);
+  kernel.assumePositive(columns);
+  kernel.assume(IrBuilder::leExpr(
+      IrBuilder::mulExpr(padded_rows, columns),
+      IrBuilder::create<Val>(int64_t{std::numeric_limits<int32_t>::max()})));
+
+  const std::vector<Val*> assumptions{
+      IrBuilder::geExpr(linear_index, kernel.zeroVal())};
+  const auto predicate = [&](int64_t padding) {
+    auto* limit = IrBuilder::addExpr(
+        rows, IrBuilder::create<Val>(padding, DataType::Index));
+    return IrBuilder::ltExpr(
+        IrBuilder::divExpr(linear_index, columns), limit);
+  };
+
+  auto* safe = simplifyExpr(predicate(4), {}, assumptions);
+  auto* comparison = dynamic_cast<BinaryOp*>(safe->definition());
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_TRUE(comparison->lhs()->sameAs(linear_index));
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+
+  auto* unsafe = predicate(9);
+  EXPECT_TRUE(simplifyExpr(unsafe, {}, assumptions)->sameAs(unsafe));
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulChecksFixedInt32InputPacking) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(IrBuilder::create<Val>(DataType::Int32));

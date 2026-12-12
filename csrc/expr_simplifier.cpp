@@ -2827,12 +2827,63 @@ Val* boundedProductOperand(Val* factor) {
   return nullptr;
 }
 
+// Compare a nonnegative a + c (or a) to a + C using the same signed
+// arithmetic width, without constructing either sum.
+bool isBoundedByNonnegativeSum(
+    Val* value,
+    Val* reference,
+    DataType dtype,
+    const Context& context) {
+  const auto* sum = reference->definition();
+  if (arithmeticOp(sum) != BinaryOpType::Add || sum->inputs().size() != 2 ||
+      !emitsSignedInteger(value, dtype) ||
+      !emitsSignedInteger(reference, dtype)) {
+    return false;
+  }
+  const auto* value_sum = value->definition();
+  const bool compare_sums = arithmeticOp(value_sum) == BinaryOpType::Add &&
+      value_sum->inputs().size() == 2;
+  const auto bound = [&](Val* term, bool upper) {
+    return constantBound(
+        term, upper, context, {.use_inherited_ordering = false});
+  };
+
+  for (const auto i : arange(2)) {
+    auto* base = sum->input(i);
+    const auto reference_offset = bound(sum->input(1 - i), false);
+    if (!reference_offset || *reference_offset < 0) {
+      continue;
+    }
+    if (sameProductFactor(base, value, context)) {
+      return bound(value, false).value_or(-1) >= 0;
+    }
+    if (!compare_sums) {
+      continue;
+    }
+    for (const auto j : arange(2)) {
+      if (!sameProductFactor(base, value_sum->input(j), context)) {
+        continue;
+      }
+      auto* offset = value_sum->input(1 - j);
+      const auto offset_lower = bound(offset, false);
+      const auto offset_upper = bound(offset, true);
+      if (offset_lower && *offset_lower >= 0 && offset_upper &&
+          *offset_upper <= *reference_offset &&
+          bound(value, false).value_or(-1) >= 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // A product of nonnegative factors bounds products obtained by decreasing
 // factors or omitting factors of at least one. With any possibly zero factor,
 // a bound on the whole product only suffices for a single multiplication.
 bool isProductBoundedByNonnegativeProduct(
     std::span<Val* const> factors,
     std::span<Val* const> reference_factors,
+    DataType dtype,
     const Context& context) {
   if (factors.size() > reference_factors.size()) {
     return false;
@@ -2843,7 +2894,9 @@ bool isProductBoundedByNonnegativeProduct(
     for (auto* operand = factor; operand != nullptr && !matched;
          operand = boundedProductOperand(operand)) {
       for (const auto& [index, reference] : enumerate(reference_factors)) {
-        if (!used[index] && sameProductFactor(reference, operand, context)) {
+        if (!used[index] &&
+            (sameProductFactor(reference, operand, context) ||
+             isBoundedByNonnegativeSum(operand, reference, dtype, context))) {
           used[index] = true;
           matched = true;
           break;
@@ -2891,7 +2944,7 @@ bool isProductBoundedByAxiom(
       continue;
     }
     if (isProductBoundedByNonnegativeProduct(
-            factors, reference_factors, context)) {
+            factors, reference_factors, dtype, context)) {
       return true;
     }
   }
@@ -3326,22 +3379,25 @@ Val* boundedPredicateProduct(
       appendPredicateFactors(operand, factors);
     }
   }
-  if (checked_group) {
-    return prove::productFromAssumptions(factors, dtype, context);
-  }
-  if (std::ranges::any_of(factors, [&](Val* factor) {
-        return isFlattenedAdd(factor) || isFlattenedMul(factor) ||
+  const bool preserve_grouping =
+      checked_group || std::ranges::any_of(factors, isFlattenedAdd);
+  const bool in_kernel = threshold->container()->isA<kir::Kernel>();
+  if ((preserve_grouping && !in_kernel) ||
+      std::ranges::any_of(factors, [&](Val* factor) {
+        return isFlattenedMul(factor) ||
             !prove::emitsSignedInteger(factor, dtype);
       })) {
     return prove::productFromAssumptions(factors, dtype, context);
   }
-  if (grouped && prove::arePartialProductsInRange(factors, dtype, context)) {
+  if (grouped && !preserve_grouping &&
+      prove::arePartialProductsInRange(factors, dtype, context)) {
     return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
   }
   if (prove::isProductBoundedByAxiom(factors, dtype, context)) {
-    if (factors.size() == 2 || !threshold->container()->isA<kir::Kernel>()) {
+    if ((factors.size() == 2 && !preserve_grouping) || !in_kernel) {
       return maybeFlattenedOpOf(BinaryOpType::Mul, std::move(factors));
     }
+    // A proved bound on the product does not justify distributing a sum.
     auto* product = IrBuilder::mulExpr(
         assoc_comm::unflatten(threshold, context),
         assoc_comm::unflatten(denominator, context));
