@@ -383,6 +383,7 @@ class Context {
 
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_than_cache_;
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_equal_cache_;
+  mutable std::unordered_map<Val*, bool> narrowed_input_exactness_cache_;
   mutable std::vector<std::pair<Val*, Val*>> active_less_than_;
   mutable std::vector<std::pair<Val*, Val*>> active_less_equal_;
 
@@ -2991,20 +2992,27 @@ bool narrowedInputsAreExact(Val* value, const Context& context) {
   if (!value->container()->isA<kir::Kernel>()) {
     return true;
   }
+  auto& cache = context.narrowed_input_exactness_cache_;
+  if (const auto it = cache.find(value); it != cache.end()) {
+    return it->second;
+  }
+
+  bool exact = false;
   if (isNarrowedInput(value)) {
     const auto lower = logicalLowerBound(value, context);
     const auto upper = logicalUpperBound(value, context);
-    return lower && *lower >= std::numeric_limits<int32_t>::min() && upper &&
+    exact = lower && *lower >= std::numeric_limits<int32_t>::min() && upper &&
         *upper <= std::numeric_limits<int32_t>::max();
+  } else if (!isNarrowingCast(value) && !isImplicitlyNarrowed(value)) {
+    const auto* definition = value->definition();
+    exact =
+        definition == nullptr ||
+        std::ranges::all_of(definition->inputs(), [&](Val* input) {
+          return !input->isScalar() || narrowedInputsAreExact(input, context);
+        });
   }
-  if (isNarrowingCast(value) || isImplicitlyNarrowed(value)) {
-    return false;
-  }
-  const auto* definition = value->definition();
-  return definition == nullptr ||
-      std::ranges::all_of(definition->inputs(), [&](Val* input) {
-           return !input->isScalar() || narrowedInputsAreExact(input, context);
-         });
+  cache.emplace(value, exact);
+  return exact;
 }
 
 // The factors k and ceilDiv(x, k) together bound x for positive k.
