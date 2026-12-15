@@ -1349,6 +1349,15 @@ TEST_F(ReshapeTest, AutomaticIndex32ShapeAssumptionsOnKernelReuse) {
   // Across input IDs the forced-width path skips the automatic range
   // selection, so matching index types alone cannot justify kernel reuse.
   EXPECT_EQ(runtime->getMaybeHeuristicsFor(args, PrimDataType::Int32), nullptr);
+
+  FusionExecutorCache forced_cache(std::make_unique<Fusion>(*cache.fusion()));
+  forced_cache.runFusionWithInputs(args, PrimDataType::Int32);
+  auto* forced_runtime = forced_cache.getMostRecentKernelRuntime();
+  ASSERT_EQ(forced_runtime->getIndexType(), PrimDataType::Int32);
+
+  // A forced-width kernel has no automatic shape bounds. Automatic
+  // selection can reuse it when the scheduler's parameters still match.
+  EXPECT_NE(forced_runtime->getMaybeHeuristicsFor(args), nullptr);
 }
 
 TEST_F(ReshapeTest, ExpandFlatten) {

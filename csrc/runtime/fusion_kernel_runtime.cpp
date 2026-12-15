@@ -470,8 +470,8 @@ std::unique_ptr<HeuristicParamsList> FusionKernelRuntime::getMaybeHeuristicsFor(
       const auto& previous = heuristics_->at(group_id);
       // Forced selection bypasses the bounds used by the automatically
       // selected kernel. Keep the bounds associated with its input shapes.
-      if (heuristic_params->has_automatic_index32_bounds !=
-              previous->has_automatic_index32_bounds ||
+      if ((previous->has_automatic_index32_bounds &&
+           !heuristic_params->has_automatic_index32_bounds) ||
           !heuristic_params->sameAs(previous.get())) {
         return nullptr;
       }
