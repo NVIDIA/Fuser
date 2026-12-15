@@ -3326,7 +3326,32 @@ bool isProductBoundedByNonnegativeProduct(
         break;
       }
     }
-    if (!matched) {
+    if (matched) {
+      continue;
+    }
+    if (literal <= 1) {
+      return false;
+    }
+
+    // The query may have folded literals that the witness retains as
+    // separate factors. Divide the required factor up at each step so the
+    // witness product never needs to be computed.
+    auto required = literal;
+    for (const auto& [index, reference] : enumerate(reference_factors)) {
+      if (used[index] || !reference->isConst()) {
+        continue;
+      }
+      const auto multiplier = normalizedSignedLiteral(reference, context);
+      if (!multiplier || *multiplier <= 1) {
+        continue;
+      }
+      used[index] = true;
+      required = required / *multiplier + (required % *multiplier != 0);
+      if (required == 1) {
+        break;
+      }
+    }
+    if (required != 1) {
       return false;
     }
   }

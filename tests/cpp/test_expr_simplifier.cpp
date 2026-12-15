@@ -1939,6 +1939,60 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsNormalizedVolumeBound) {
   }
 }
 
+TEST(ExprSimplifierCpuTest, PredicateDivToMulBoundsAPartitionedLiteralFactor) {
+  for (const bool has_extra_axis : {false, true}) {
+    Fusion fusion;
+    kir::Kernel kernel(&fusion, DataType::Int32);
+    FusionGuard guard(&kernel);
+    const auto index = [](int64_t value) {
+      return IrBuilder::create<Val>(value, DataType::Index);
+    };
+    auto* a = "T0.logical_size[0]"_;
+    auto* b = "T0.logical_size[1]"_;
+    auto* c = "T0.logical_size[4]"_;
+    auto* trailing = IrBuilder::mulExpr(b, c);
+    for (auto* extent : {a, b, c}) {
+      kernel.assumePositive(extent);
+    }
+    if (has_extra_axis) {
+      auto* d = "T0.logical_size[5]"_;
+      kernel.assumePositive(d);
+      trailing = IrBuilder::mulExpr(trailing, d);
+    }
+    auto* volume = IrBuilder::mulExpr(
+        IrBuilder::mulExpr(index(2), a),
+        IrBuilder::mulExpr(index(4), trailing));
+    kernel.assume(IrBuilder::leExpr(
+        volume,
+        IrBuilder::create<Val>(int64_t{std::numeric_limits<int32_t>::max()})));
+
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    const std::vector<Val*> assumptions{
+        IrBuilder::geExpr(numerator, kernel.zeroVal())};
+    for (int64_t factor : {8, 9}) {
+      auto* divisor = IrBuilder::mulExpr(index(factor), trailing);
+      auto* predicate =
+          IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), a);
+      auto* result = simplifyExpr(predicate, {}, assumptions);
+      auto* comparison = dynamic_cast<BinaryOp*>(result->definition());
+      ASSERT_NE(comparison, nullptr);
+      EXPECT_EQ(comparison->getBinaryOpType(), BinaryOpType::LT);
+      EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+      if (factor == 8) {
+        EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+      } else {
+        // A = 238609295 and all other extents one satisfy the witness,
+        // but A * 9 is greater than INT32_MAX.
+        auto* division =
+            dynamic_cast<BinaryOp*>(comparison->lhs()->definition());
+        ASSERT_NE(division, nullptr);
+        EXPECT_EQ(division->getBinaryOpType(), BinaryOpType::Div);
+        EXPECT_TRUE(division->lhs()->sameAs(numerator));
+      }
+    }
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsLiteralFactor) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
   FusionGuard guard(&kernel);
