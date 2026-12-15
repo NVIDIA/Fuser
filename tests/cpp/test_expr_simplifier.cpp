@@ -1717,6 +1717,47 @@ TEST(ExprSimplifierCpuTest, ProvesNonnegativeQuotientWithPackedProductDivisor) {
                   ->isTrue());
 }
 
+TEST(ExprSimplifierCpuTest, PredicateDivToMulProjectsRoundedUpProductBounds) {
+  constexpr int64_t unsafe_cap =
+      int64_t{std::numeric_limits<int32_t>::max()} + 1;
+  const auto index = [](int64_t value) {
+    return IrBuilder::create<Val>(value, DataType::Index);
+  };
+  for (const auto cap : {int64_t{1} << 30, unsafe_cap}) {
+    Fusion fusion;
+    kir::Kernel kernel(&fusion, DataType::Int32);
+    FusionGuard guard(&kernel);
+    auto* extent = "T0.logical_size[0]"_;
+    auto* stride = "T0.logical_size[1]"_;
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    auto* four = index(4);
+    auto* rounded = IrBuilder::ceilDivExpr(extent, four);
+    kernel.assumePositive(extent);
+    kernel.assumePositive(stride);
+    kernel.assumePositive(rounded);
+    kernel.assume(IrBuilder::leExpr(
+        IrBuilder::mulExpr(rounded, IrBuilder::mulExpr(four, stride)),
+        IrBuilder::create<Val>(cap)));
+
+    auto* predicate = IrBuilder::ltExpr(
+        IrBuilder::divExpr(IrBuilder::divExpr(numerator, stride), rounded),
+        four);
+    auto* result = simplifyExpr(
+        predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
+    if (cap == unsafe_cap) {
+      // An extent of INT32_MAX and a stride of one allow a rounded-up
+      // product of INT32_MAX + 1 under this axiom.
+      EXPECT_TRUE(result->sameAs(predicate));
+    } else {
+      auto* comparison = dynamic_cast<BinaryOp*>(result->definition());
+      ASSERT_NE(comparison, nullptr);
+      EXPECT_EQ(comparison->getBinaryOpType(), BinaryOpType::LT);
+      EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+      EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+    }
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
   for (bool floating_padding : {false, true}) {
     kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);

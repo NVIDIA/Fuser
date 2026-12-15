@@ -2959,6 +2959,35 @@ bool narrowedInputsAreExact(Val* value, const Context& context) {
          });
 }
 
+// The factors k and ceilDiv(x, k) together bound x for positive k.
+bool matchRoundedUpLogicalFactor(
+    Val* value,
+    std::span<Val* const> factors,
+    std::vector<bool>& matched,
+    const Context& context) {
+  for (const auto& [index, factor] : enumerate(factors)) {
+    const auto* ceiling = dynamic_cast<const BinaryOp*>(factor->definition());
+    if (ceiling == nullptr ||
+        ceiling->getBinaryOpType() != BinaryOpType::CeilDiv ||
+        !sameProductFactor(ceiling->lhs(), value, context)) {
+      continue;
+    }
+    const auto divisor = normalizedSignedLiteral(ceiling->rhs(), context);
+    if (!divisor || *divisor <= 0) {
+      continue;
+    }
+    for (const auto& [multiplier_index, multiplier] : enumerate(factors)) {
+      if (multiplier->isConst() &&
+          normalizedSignedLiteral(multiplier, context) == divisor) {
+        matched[index] = true;
+        matched[multiplier_index] = true;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Project a bound on a subproduct by dividing by positive lower bounds of
 // the omitted factors. This proof neither folds the product nor emits any
 // arithmetic.
@@ -3002,7 +3031,12 @@ std::optional<int64_t> productFactorUpperBound(
       }
       return false;
     };
-    if (!std::ranges::all_of(query_factors, matches_factor) ||
+    const bool matched_query =
+        std::ranges::all_of(query_factors, matches_factor) ||
+        (domain == SignDomain::Logical && query_factors.size() == 1 &&
+         matchRoundedUpLogicalFactor(
+             query_factors.front(), factors, matched, context));
+    if (!matched_query ||
         (domain == SignDomain::Emitted && !evaluated &&
          !narrowedInputsAreExact(value, context))) {
       continue;
