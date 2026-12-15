@@ -1939,6 +1939,43 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsNormalizedVolumeBound) {
   }
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsLiteralFactor) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  const auto index = [](int64_t value) {
+    return IrBuilder::create<Val>(value, DataType::Index);
+  };
+  auto* numerator = IrBuilder::create<Val>(DataType::Index);
+  auto* a = IrBuilder::create<Val>(DataType::Index);
+  auto* b = IrBuilder::create<Val>(DataType::Index);
+  auto* c = IrBuilder::create<Val>(DataType::Index);
+  auto* divisor = IrBuilder::mulExpr(a, b);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), index(3));
+  kernel.assume(IrBuilder::leExpr(
+      IrBuilder::mulExpr(divisor, c),
+      index(std::numeric_limits<int32_t>::max())));
+  std::vector<Val*> assumptions{
+      IrBuilder::geExpr(numerator, index(0)),
+      IrBuilder::geExpr(a, index(3)),
+      IrBuilder::geExpr(b, index(1)),
+      IrBuilder::geExpr(c, index(2))};
+
+  // Even if a is large enough to match 3, it must also match itself.
+  // A factor c of size two cannot bound 3 * a * b.
+  auto* unchanged =
+      simplifyExpr(predicate, {}, assumptions)->definition()->as<BinaryOp>();
+  EXPECT_EQ(
+      unchanged->lhs()->definition()->as<BinaryOp>()->getBinaryOpType(),
+      BinaryOpType::Div);
+
+  assumptions.back() = IrBuilder::geExpr(c, index(3));
+  auto* rewritten =
+      simplifyExpr(predicate, {}, assumptions)->definition()->as<BinaryOp>();
+  EXPECT_TRUE(rewritten->lhs()->sameAs(numerator));
+  EXPECT_EQ(rewritten->rhs()->dtype(), DataType::Index);
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulMatchesReorderedMinFactors) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int);
   FusionGuard guard(&kernel);

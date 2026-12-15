@@ -3290,15 +3290,44 @@ bool isProductBoundedByNonnegativeProduct(
     }
     return false;
   };
+  std::vector<int64_t> unmatched_literals;
   for (auto* factor : factors) {
-    if (!match(match, factor)) {
+    if (match(match, factor)) {
+      continue;
+    }
+    if (!factor->isConstInt() || !emitsSignedInteger(factor, dtype)) {
+      return false;
+    }
+    const auto literal = factor->value().as<int64_t>();
+    if (literal < 0) {
+      return false;
+    }
+    unmatched_literals.push_back(literal);
+  }
+
+  const auto lower_bound = [&](Val* reference) {
+    return constantBound(
+        reference, /*upper=*/false, context, {.use_inherited_ordering = false});
+  };
+  // Match literal factors after the other factors have chosen their
+  // references. The largest literals have the fewest choices.
+  std::ranges::sort(unmatched_literals, std::ranges::greater{});
+  for (const auto literal : unmatched_literals) {
+    bool matched = false;
+    for (const auto& [index, reference] : enumerate(reference_factors)) {
+      if (!used[index] && lower_bound(reference).value_or(-1) >= literal) {
+        used[index] = true;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
       return false;
     }
   }
 
   for (const auto& [index, reference] : enumerate(reference_factors)) {
-    const auto lower = constantBound(
-        reference, /*upper=*/false, context, {.use_inherited_ordering = false});
+    const auto lower = lower_bound(reference);
     const auto required = factors.size() > 2 || !used[index] ? 1 : 0;
     if (!lower || *lower < required) {
       return false;
