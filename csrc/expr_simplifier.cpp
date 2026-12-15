@@ -2907,9 +2907,13 @@ std::optional<int64_t> logicalLowerBound(Val* value, const Context& context) {
   return lower;
 }
 
-// In a mathematical sum with nonnegative other terms, an addend is no
-// greater than the sum.
-bool isBoundedByLogicalSum(Val* sum, Val* value, const Context& context) {
+// A sum bounds any sub-sum when the omitted addends are nonnegative.
+template <typename LowerBound>
+bool isBoundedBySum(
+    Val* sum,
+    Val* value,
+    const Context& context,
+    const LowerBound& lower_bound) {
   if (sameProductFactor(sum, value, context)) {
     return true;
   }
@@ -2917,18 +2921,42 @@ bool isBoundedByLogicalSum(Val* sum, Val* value, const Context& context) {
   if (arithmeticOp(definition) != BinaryOpType::Add) {
     return false;
   }
+  const auto nonnegative = [&](Val* operand) {
+    return lower_bound(operand).value_or(-1) >= 0;
+  };
+  const auto* query = value->definition();
+  if (arithmeticOp(query) == BinaryOpType::Add) {
+    auto remaining = definition->inputs();
+    const auto remove_match = [&](Val* addend) {
+      const auto match = std::ranges::find_if(remaining, [&](Val* term) {
+        return sameProductFactor(term, addend, context);
+      });
+      if (match == remaining.end()) {
+        return false;
+      }
+      remaining.erase(match);
+      return true;
+    };
+    if (std::ranges::all_of(query->inputs(), remove_match) &&
+        std::ranges::all_of(remaining, nonnegative)) {
+      return true;
+    }
+  }
   bool matched = false;
   for (auto* operand : definition->inputs()) {
-    if (!matched && isBoundedByLogicalSum(operand, value, context)) {
+    if (!matched && isBoundedBySum(operand, value, context, lower_bound)) {
       matched = true;
-      continue;
-    }
-    const auto lower = logicalLowerBound(operand, context);
-    if (!lower || *lower < 0) {
+    } else if (!nonnegative(operand)) {
       return false;
     }
   }
   return matched;
+}
+
+bool isBoundedByLogicalSum(Val* sum, Val* value, const Context& context) {
+  return isBoundedBySum(sum, value, context, [&](Val* operand) {
+    return logicalLowerBound(operand, context);
+  });
 }
 
 std::optional<int64_t> logicalUpperBound(Val* value, const Context& context) {
@@ -3182,29 +3210,31 @@ bool isBoundedByNonnegativeSum(
   reference = context.normalizedOperand(reference);
   value = context.normalizedOperand(value);
   const auto* sum = reference->definition();
-  if (arithmeticOp(sum) != BinaryOpType::Add || sum->inputs().size() != 2 ||
+  if (arithmeticOp(sum) != BinaryOpType::Add ||
       !emitsSignedInteger(value, dtype) ||
       !emitsSignedInteger(reference, dtype)) {
     return false;
   }
-  const auto* value_sum = value->definition();
-  const bool compare_sums = arithmeticOp(value_sum) == BinaryOpType::Add &&
-      value_sum->inputs().size() == 2;
   const auto bound = [&](Val* term, bool upper) {
     return constantBound(
         term, upper, context, {.use_inherited_ordering = false});
   };
+  if (isBoundedBySum(reference, value, context, [&](Val* operand) {
+        return bound(operand, false);
+      })) {
+    return bound(value, false).value_or(-1) >= 0;
+  }
 
+  const auto* value_sum = value->definition();
+  if (sum->inputs().size() != 2 ||
+      arithmeticOp(value_sum) != BinaryOpType::Add ||
+      value_sum->inputs().size() != 2) {
+    return false;
+  }
   for (const auto i : arange(2)) {
     auto* base = sum->input(i);
     const auto reference_offset = bound(sum->input(1 - i), false);
     if (!reference_offset || *reference_offset < 0) {
-      continue;
-    }
-    if (sameProductFactor(base, value, context)) {
-      return bound(value, false).value_or(-1) >= 0;
-    }
-    if (!compare_sums) {
       continue;
     }
     for (const auto j : arange(2)) {

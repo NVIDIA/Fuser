@@ -1777,6 +1777,55 @@ TEST(ExprSimplifierCpuTest, CancelsNegatedSumInProofOperands) {
   }
 }
 
+TEST(ExprSimplifierCpuTest, PredicateDivToMulBoundsSubSumsOfAProductFactor) {
+  constexpr int64_t safe_cap = int64_t{1} << 30;
+  for (const auto cap : {safe_cap, std::numeric_limits<int64_t>::max()}) {
+    Fusion fusion;
+    kir::Kernel kernel(&fusion, DataType::Int32);
+    FusionGuard guard(&kernel);
+    auto* a = "T0.logical_size[0]"_;
+    auto* b = "T1.logical_size[0]"_;
+    auto* c = "T2.logical_size[0]"_;
+    auto* width = "T0.logical_size[1]"_;
+    auto* numerator = IrBuilder::create<Val>(DataType::Index);
+    auto* four = IrBuilder::create<Val>(4L, DataType::Index);
+    auto* total = IrBuilder::addExpr(IrBuilder::addExpr(a, b), c);
+    for (auto* extent : {a, b, c, width}) {
+      kernel.assumePositive(extent);
+    }
+    kernel.assume(IrBuilder::leExpr(
+        IrBuilder::mulExpr(total, width), IrBuilder::create<Val>(cap)));
+
+    for (auto* tail : {c, IrBuilder::addExpr(b, c)}) {
+      auto* shifted = IrBuilder::addExpr(total, IrBuilder::negExpr(tail));
+      auto* predicate = IrBuilder::ltExpr(
+          IrBuilder::divExpr(numerator, IrBuilder::ceilDivExpr(width, four)),
+          shifted);
+      auto* result = simplifyExpr(
+          predicate, {}, {IrBuilder::geExpr(numerator, kernel.zeroVal())});
+      auto* comparison = dynamic_cast<BinaryOp*>(result->definition());
+      ASSERT_NE(comparison, nullptr);
+      EXPECT_EQ(comparison->getBinaryOpType(), BinaryOpType::LT);
+      EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+      if (cap == safe_cap) {
+        EXPECT_TRUE(comparison->lhs()->sameAs(numerator));
+        auto* multiply =
+            dynamic_cast<BinaryOp*>(comparison->rhs()->definition());
+        ASSERT_NE(multiply, nullptr);
+        EXPECT_EQ(multiply->getBinaryOpType(), BinaryOpType::Mul);
+      } else {
+        // A = 2^30, B = C = 1, and W = 5 satisfy the wider volume bound
+        // while A * ceilDiv(W, 4) overflows Index32.
+        auto* division =
+            dynamic_cast<BinaryOp*>(comparison->lhs()->definition());
+        ASSERT_NE(division, nullptr);
+        EXPECT_EQ(division->getBinaryOpType(), BinaryOpType::Div);
+        EXPECT_TRUE(division->lhs()->sameAs(numerator));
+      }
+    }
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
   for (bool floating_padding : {false, true}) {
     kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
