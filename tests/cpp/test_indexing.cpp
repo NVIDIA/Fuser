@@ -141,29 +141,19 @@ std::string prettyPrintPredicate(Val* pred) {
   return ss.str();
 }
 
-// AbstractGetReference and IndexValidator are used to validate
-// lowered index vals. Each test subclasses either or both of
-// getLinearIndex and getLinearIndexString of
-// AbstractGetReference. IndexValidator traverses lowered exprs to
-// validate each tensor indices.
+// IndexValidator traverses lowered expressions and compares tensor indices
+// against the reference expressions supplied by each test.
 class AbstractGetReference {
  public:
   AbstractGetReference(const TensorIndexer& indexer, const IdModel& id_model)
       : indexer_(indexer), id_model_(id_model) {}
   virtual ~AbstractGetReference() = default;
 
-  // Returns the index of a given tensor. If maybe_consumer is not
-  // nullptr, tv is indexed as a consumer. Otherwise, it's indexed as
-  // a producer of maybe_consumer
+  // Returns the index of tv as a producer of maybe_consumer when supplied,
+  // or as a consumer otherwise.
   virtual Val* getLinearIndex(TensorView* tv, TensorView* maybe_consumer)
       const {
     return nullptr;
-  }
-
-  virtual std::string getLinearIndexString(
-      TensorView* tv,
-      TensorView* maybe_consumer) const {
-    return std::string();
   }
 
   // Returns the inline predicate of a given tensor.
@@ -260,20 +250,7 @@ class IndexValidator : public kir::IrVisitor {
           << (out_ti != nullptr ? "producer" : "consumer")
           << "\nRef: " << ref->toInlineString()
           << "\nActual: " << actual->toInlineString();
-      return;
     }
-
-    // If nullptr is returned, check if a string ref is available
-    std::string ref_str = get_ref_.getLinearIndexString(tv, maybe_consumer);
-    if (!ref_str.empty()) {
-      EXPECT_EQ(actual->toInlineString(), ref_str)
-          << "Validation failure of " << ti->view()->toString() << " as "
-          << (out_ti != nullptr ? "producer" : "consumer")
-          << "\nRef: " << ref_str << "\nActual: " << actual->toInlineString();
-      return;
-    }
-
-    // If no ref is obtained, skip validation
   }
 
   template <typename... Args>
@@ -823,6 +800,22 @@ TEST_F(IndexingTest, Reshape) {
           getLoopIndices(consumer_tv, indexer_, for_loops_);
 
       switch (tv->name()) {
+        case 0: {
+          NVF_ERROR(!as_consumer);
+          auto* inner_stride = IrBuilder::create<Val>(10L, DataType::Index);
+          auto* outer_stride = IrBuilder::create<Val>(20L, DataType::Index);
+          auto* linear = addExpr(
+              mulExpr(loop_indices.at(0), outer_stride),
+              addExpr(
+                  mulExpr(loop_indices.at(1), inner_stride),
+                  loop_indices.at(2)));
+
+          // Recover the two coordinates of the intermediate shape [4, 25].
+          auto* reshape_width = IrBuilder::create<Val>(25L, DataType::Index);
+          return addExpr(
+              mulExpr(divExpr(linear, reshape_width), reshape_width),
+              modExpr(linear, reshape_width));
+        }
         case 1:
         case 2:
         case 3:
@@ -848,24 +841,6 @@ TEST_F(IndexingTest, Reshape) {
         }
         default:
           return nullptr;
-      }
-    }
-
-    std::string getLinearIndexString(TensorView* tv, TensorView* maybe_consumer)
-        const override {
-      switch (tv->name()) {
-        case 0: {
-          // It isn't straightforward to do structural checking as the other
-          // tests since there's no particular rule about which domain is used
-          // to provide the extent of the group. However, since everything
-          // should be deterministic, string match should also work.
-          return std::string(
-              "( ( ( ( ( i130 * 20 ) + ( ( i131 * 10 ) + i132 ) ) / 25 ) * 25 "
-              ") "
-              "+ ( ( ( i130 * 20 ) + ( ( i131 * 10 ) + i132 ) ) % 25 ) )");
-        }
-        default:
-          return std::string();
       }
     }
   };
