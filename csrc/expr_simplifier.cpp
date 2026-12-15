@@ -384,6 +384,8 @@ class Context {
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_than_cache_;
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_equal_cache_;
   mutable std::unordered_map<Val*, bool> narrowed_input_exactness_cache_;
+  mutable std::unordered_map<std::pair<Val*, bool>, std::optional<int64_t>>
+      declared_bound_cache_;
   mutable std::vector<std::pair<Val*, Val*>> active_less_than_;
   mutable std::vector<std::pair<Val*, Val*>> active_less_equal_;
 
@@ -2873,6 +2875,12 @@ std::optional<int64_t> declaredBound(
     Val* value,
     bool upper,
     const Context& context) {
+  auto& cache = context.declared_bound_cache_;
+  const auto key = std::pair{value, upper};
+  if (const auto it = cache.find(key); it != cache.end()) {
+    return it->second;
+  }
+
   std::optional<int64_t> result;
   for (const auto& [lhs, rhs, strict] : context.getBoundAxioms()) {
     auto* subject = upper ? lhs : rhs;
@@ -2886,6 +2894,7 @@ std::optional<int64_t> declaredBound(
       result = limit;
     }
   }
+  cache.emplace(key, result);
   return result;
 }
 
