@@ -1877,6 +1877,57 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulMatchesReorderedMinFactors) {
   EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsMinFromProductBound) {
+  for (auto dtype : {DataType::Int32, DataType::Int}) {
+    kir::Kernel kernel(FusionGuard::getCurFusion(), dtype);
+    FusionGuard guard(&kernel);
+    const auto index = [](int64_t value) {
+      return IrBuilder::create<Val>(value, DataType::Index);
+    };
+    auto* i = IrBuilder::create<Val>(DataType::Index);
+    auto* a = IrBuilder::create<Val>(DataType::Index);
+    auto* b = IrBuilder::create<Val>(DataType::Index);
+    auto* c = IrBuilder::create<Val>(DataType::Index);
+    auto* divisor = IrBuilder::minExpr(index(4), b);
+    auto* predicate = IrBuilder::ltExpr(IrBuilder::divExpr(i, divisor), a);
+    auto* volume = IrBuilder::mulExpr(IrBuilder::mulExpr(a, b), c);
+    const int64_t max = dtype == DataType::Int32
+        ? std::numeric_limits<int32_t>::max()
+        : std::numeric_limits<int64_t>::max();
+    kernel.assume(IrBuilder::leExpr(volume, index(max)));
+    std::vector<Val*> assumptions{
+        IrBuilder::geExpr(i, index(0)),
+        IrBuilder::geExpr(a, index(1)),
+        IrBuilder::geExpr(b, index(1)),
+        IrBuilder::geExpr(c, index(0))};
+    const auto retains_division = [&](Val* expression) {
+      const auto* comparison = simplifyExpr(expression, {}, assumptions)
+                                   ->definition()
+                                   ->as<BinaryOp>();
+      const auto* division =
+          dynamic_cast<BinaryOp*>(comparison->lhs()->definition());
+      return division != nullptr &&
+          division->getBinaryOpType() == BinaryOpType::Div;
+    };
+    // If c can be zero, the volume does not bound a * min(4, b).
+    EXPECT_TRUE(retains_division(predicate));
+
+    // A bound on a alone can be as large as max. The relation min(4, b) <= b
+    // and c >= 1 lets the prover bound the product in the original width.
+    assumptions.back() = IrBuilder::geExpr(c, index(1));
+    auto* comparison =
+        simplifyExpr(predicate, {}, assumptions)->definition()->as<BinaryOp>();
+    EXPECT_TRUE(comparison->lhs()->sameAs(i));
+    EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+
+    // A nonnegative b does not bound the magnitude of a negative minimum.
+    auto* cap = IrBuilder::create<Val>(DataType::Index);
+    auto* signed_threshold =
+        IrBuilder::ltExpr(IrBuilder::divExpr(i, a), IrBuilder::minExpr(cap, b));
+    EXPECT_TRUE(retains_division(signed_threshold));
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulChecksFixedInt32InputPacking) {
   auto* fusion = FusionGuard::getCurFusion();
   fusion->addInput(IrBuilder::create<Val>(DataType::Int32));

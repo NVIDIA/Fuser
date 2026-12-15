@@ -3191,21 +3191,32 @@ bool isProductBoundedByNonnegativeProduct(
     return false;
   }
   std::vector<bool> used(reference_factors.size(), false);
-  for (auto* factor : factors) {
-    bool matched = false;
-    for (auto* operand = factor; operand != nullptr && !matched;
+  const auto match = [&](const auto& self, Val* factor) -> bool {
+    for (auto* operand = factor; operand != nullptr;
          operand = boundedProductOperand(operand)) {
       for (const auto& [index, reference] : enumerate(reference_factors)) {
         if (!used[index] &&
             (sameProductFactor(reference, operand, context) ||
              isBoundedByNonnegativeSum(operand, reference, dtype, context))) {
           used[index] = true;
-          matched = true;
-          break;
+          return true;
         }
       }
+      // A nonnegative minimum is bounded by any of its operands.
+      const auto* definition = operand->definition();
+      if (arithmeticOp(definition) == BinaryOpType::Min &&
+          emitsSignedInteger(operand, dtype) &&
+          isNonNegative(operand, context, SignDomain::Emitted) &&
+          std::ranges::any_of(definition->inputs(), [&](Val* input) {
+            return self(self, input);
+          })) {
+        return true;
+      }
     }
-    if (!matched) {
+    return false;
+  };
+  for (auto* factor : factors) {
+    if (!match(match, factor)) {
       return false;
     }
   }
