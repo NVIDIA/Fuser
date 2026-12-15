@@ -2224,6 +2224,11 @@ std::optional<int64_t> constantBound(
     bool upper,
     const Context& context,
     ConstantBoundOptions options = {}) {
+  // The device's magic zero prevents compiler hoisting, but its runtime
+  // value is zero. Use that fact only for bounds, keeping the IR value.
+  if (value->container()->isA<kir::Kernel>() && isMagicZero(value)) {
+    return 0;
+  }
   if (auto* literal = context.equalConstant(value); literal->isConst()) {
     return literal->value().as<int64_t>();
   }

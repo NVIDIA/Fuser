@@ -2212,6 +2212,35 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulUsesPackedRemainderThresholdSign) {
   }
 }
 
+TEST_F(ExprSimplifierTest, PredicateDivToMulUsesMagicZeroBound) {
+  kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* i = IrBuilder::create<Val>(DataType::Index);
+  auto* size = "T0.logical_size[0]"_;
+  const auto index = [](int64_t value) {
+    return IrBuilder::create<Val>(value, DataType::Index);
+  };
+  kernel.assumePositive(size);
+  kernel.assume(IrBuilder::leExpr(size, index(256)));
+
+  auto* divisor = IrBuilder::mulExpr(size, index(2));
+  auto* protected_index = IrBuilder::addExpr(i, kernel.magicZeroVal());
+  auto* numerator = IrBuilder::addExpr(protected_index, size);
+  auto* predicate =
+      IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), index(3));
+  std::vector<Val*> assumptions{
+      IrBuilder::geExpr(i, index(0)), IrBuilder::leExpr(i, index(127))};
+  auto* comparison =
+      simplifyExpr(predicate, {}, assumptions)->definition()->as<BinaryOp>();
+  EXPECT_EQ(
+      comparison->lhs()->definition()->as<BinaryOp>()->getBinaryOpType(),
+      BinaryOpType::Add);
+  EXPECT_NE(
+      comparison->lhs()->toInlineString().find(kMagicZeroName),
+      std::string::npos);
+  EXPECT_EQ(comparison->rhs()->dtype(), DataType::Index);
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsEachIndex32PartialProduct) {
   kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);
   FusionGuard guard(&kernel);
