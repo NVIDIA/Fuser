@@ -107,7 +107,24 @@ class EmptyTensorRemover : public DeadCodeRemover {
           tv->toString());
       auto shape = noReductionShape(tv);
       auto dtype = tv->getDataType();
-      auto new_tv = zeros(shape, dtype, /*maybe_symbolic=*/false);
+      const auto& logical = tv->getLogicalDomain();
+      const bool has_explicit_layout = tv->hasAllocation() ||
+          tv->getLoopDomain() != logical ||
+          tv->getAlternateLoopDomain().has_value();
+      if (!has_explicit_layout || shape.size() != logical.size()) {
+        registerReplacement(tv, zeros(shape, dtype, /*maybe_symbolic=*/false));
+        return;
+      }
+
+      // Keep the allocation and loop domains of explicitly laid-out outputs.
+      // Both can contain transforms on the same logical axis.
+      auto* domain = IrBuilder::create<TensorDomain>(tv->domain());
+      auto* new_tv = IrBuilder::create<TensorView>(domain, dtype);
+      new_tv->setDeviceMesh(tv->getDeviceMesh());
+      // FullOp takes the non-reduction logical sizes followed by the fill
+      // value.
+      shape.push_back(tv->fusion()->zeroVal(dtype));
+      FullOp::newObject(tv->fusion(), std::move(shape), {new_tv}, {});
       registerReplacement(tv, new_tv);
     }
   }

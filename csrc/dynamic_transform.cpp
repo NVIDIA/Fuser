@@ -1031,11 +1031,27 @@ void DynamicTransformConcretizer::concretizeReshape() {
 
 void DynamicTransformConcretizer::concretizeResize() {
   // Concretize each resize op.
+  const auto& original_extents = info_->initialInfo()->getMaybeZeroExtents();
   for (const auto& [id_index, iter_type] : info_->getResizeIterTypes()) {
     auto id = info_->initialInfo()->getDynamicResizedIterDomains().at(id_index);
     NVF_CHECK(
         id->definition() && id->definition()->isA<Resize>(),
         "Resized IterDomain must have a Resize definition");
+
+    // Rebuilding the Resize creates a new extent, so the original extent's
+    // zero replacement would not reach the new IterDomain.
+    auto* extent = id->getMaybeExpandedExtent();
+    if (std::ranges::any_of(info_->getEmptyExtents(), [&](int64_t index) {
+          return original_extents.at(index) == extent;
+        })) {
+      auto* empty_id = IterDomainBuilder(id)
+                           .extent(id->container()->zeroVal(extent->dtype()))
+                           .iter_type(iter_type)
+                           .build();
+      registerConcretization(id, empty_id);
+      continue;
+    }
+
     auto def = id->definition()->as<Resize>();
     auto new_id = IterDomain::resize(
         def->in(),

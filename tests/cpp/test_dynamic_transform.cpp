@@ -13,6 +13,7 @@
 #include "expr_evaluator.h"
 #include "multidevice/utils.h"
 #include "ops/all_ops.h"
+#include "preseg_passes/remove_empty.h"
 #include "scheduler/tools/inlining.h"
 #include "scheduler/utils.h"
 #include "tests/cpp/utils.h"
@@ -1306,6 +1307,82 @@ TEST_F(DynamicTransformTest, ConcretizeConstantExtents) {
   auto outputs = executor_cache.runFusionWithInputs({t0});
 
   testValidate(fusion, outputs, {t0}, __LINE__, __FILE__);
+}
+
+TEST(DynamicTransformCpuTest, ConcretizeEmptyResize) {
+  Fusion fusion;
+  FusionGuard fg(&fusion);
+  auto* in = makeSymbolicTensor(2);
+  fusion.addInput(in);
+  auto* minus_one = IrBuilder::create<Val>(-1L);
+  auto* out = pad(in, {minus_one, minus_one});
+  out->setAllocationDomain({out->axis(1), out->axis(0)}, true);
+  fusion.addOutput(out);
+
+  ExpressionEvaluator evaluator;
+  evaluator.bind(in->axis(0)->extent(), 4L);
+  evaluator.bind(in->axis(1)->extent(), 2L);
+  auto initial_info = DynamicTransform::getInitialInfo(&fusion);
+  DynamicTransformConcretizationInfo info(&initial_info, &evaluator);
+  DynamicTransform::concretizeFusion(&fusion, &info);
+
+  auto* concretized = fusion.outputs().at(0)->as<TensorView>();
+  EXPECT_TRUE(concretized->getLogicalDomain().at(1)->extent()->isZeroInt());
+
+  OptimizationPass<preseg_passes::RemoveEmptyPass>::runPass(&fusion);
+  auto* empty = fusion.outputs().at(0)->as<TensorView>();
+  EXPECT_TRUE(empty->definition()->isA<FullOp>());
+  ASSERT_TRUE(empty->hasAllocation());
+  EXPECT_EQ(
+      empty->getAllocationDomain().at(0), empty->getLogicalDomain().at(1));
+  EXPECT_EQ(
+      empty->getAllocationDomain().at(1), empty->getLogicalDomain().at(0));
+}
+
+TEST(DynamicTransformCpuTest, RemoveEmptyWithIndependentAllocationDomain) {
+  Fusion fusion;
+  FusionGuard fg(&fusion);
+  auto* out = zeros(
+      {IrBuilder::create<Val>(4L), IrBuilder::create<Val>(0L)},
+      DataType::Float,
+      /*maybe_symbolic=*/false);
+  out->split(0, 2);
+  out->setAllocationDomain(out->getLoopDomain(), true);
+  out->setLoopDomain(out->getLogicalDomain());
+  out->split(0, 4);
+  fusion.addOutput(out);
+
+  const auto allocation = out->getAllocationDomain();
+  const auto loop = out->getLoopDomain();
+  const auto contiguity = out->getContiguity();
+  OptimizationPass<preseg_passes::RemoveEmptyPass>::runPass(&fusion);
+
+  auto* empty = fusion.outputs().at(0)->as<TensorView>();
+  EXPECT_TRUE(empty->definition()->isA<FullOp>());
+  EXPECT_EQ(empty->getAllocationDomain(), allocation);
+  EXPECT_EQ(empty->getLoopDomain(), loop);
+  EXPECT_EQ(empty->getContiguity(), contiguity);
+}
+
+TEST(DynamicTransformCpuTest, RemoveEmptyReductionUsesOutputShape) {
+  Fusion fusion;
+  FusionGuard fg(&fusion);
+  auto* in = zeros(
+      {IrBuilder::create<Val>(0L), IrBuilder::create<Val>(4L)},
+      DataType::Float,
+      /*maybe_symbolic=*/false);
+  auto* out = sum(in, {1});
+  ASSERT_TRUE(out->hasReduction());
+  out->setAllocationDomain(out->getLogicalDomain(), true);
+  fusion.addOutput(out);
+
+  OptimizationPass<preseg_passes::RemoveEmptyPass>::runPass(&fusion);
+
+  auto* empty = fusion.outputs().at(0)->as<TensorView>();
+  EXPECT_TRUE(empty->definition()->isA<FullOp>());
+  EXPECT_FALSE(empty->hasReduction());
+  ASSERT_EQ(empty->getLogicalDomain().size(), 1);
+  EXPECT_TRUE(empty->getLogicalDomain().at(0)->extent()->isZeroInt());
 }
 
 // Test that dynamic reductions that should result in squeezes are handled
