@@ -1758,6 +1758,25 @@ TEST(ExprSimplifierCpuTest, PredicateDivToMulProjectsRoundedUpProductBounds) {
   }
 }
 
+TEST(ExprSimplifierCpuTest, CancelsNegatedSumInProofOperands) {
+  Fusion fusion;
+  kir::Kernel kernel(&fusion, DataType::Int32);
+  FusionGuard guard(&kernel);
+  auto* a = IrBuilder::create<Val>(DataType::Index);
+  auto* b = IrBuilder::create<Val>(DataType::Index);
+  auto* c = IrBuilder::create<Val>(DataType::Index);
+  auto* equal_to_a = IrBuilder::create<Val>(DataType::Index);
+  auto* total = IrBuilder::addExpr(IrBuilder::addExpr(a, b), c);
+  const std::vector<Val*> assumptions{IrBuilder::eqExpr(a, equal_to_a)};
+  for (auto* last_addend : {c, b}) {
+    auto* tail = IrBuilder::addExpr(b, last_addend);
+    auto* shifted = IrBuilder::addExpr(total, IrBuilder::negExpr(tail));
+    auto* predicate = IrBuilder::eqExpr(shifted, equal_to_a);
+    EXPECT_EQ(
+        simplifyExpr(predicate, {}, assumptions)->isTrue(), last_addend == c);
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
   for (bool floating_padding : {false, true}) {
     kir::Kernel kernel(FusionGuard::getCurFusion(), DataType::Int32);

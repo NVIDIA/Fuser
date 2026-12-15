@@ -2697,6 +2697,7 @@ Val* normalizeOperand(
     return value;
   }
   std::vector<Val*> operands;
+  std::vector<Val*> negative_addends;
   int64_t offset = 0;
   const auto collect = [&](const auto& self, Val* input, bool negate) -> bool {
     // Preserve individual factors, even when the original tree grouped a
@@ -2718,7 +2719,15 @@ Val* normalizeOperand(
         return self(self, term, negate);
       });
     }
-    if (canonical_op == BinaryOpType::Add && input->isConst()) {
+    if (canonical_op != BinaryOpType::Add) {
+      operands.push_back(input);
+      return true;
+    }
+    if (const auto* unary = dynamic_cast<const UnaryOp*>(input->definition());
+        unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Neg) {
+      return self(self, unary->in(), !negate);
+    }
+    if (input->isConst()) {
       const auto literal = input->value().as<int64_t>();
       if (literal < -max || literal > max) {
         return false;
@@ -2729,14 +2738,17 @@ Val* normalizeOperand(
         return false;
       }
       offset += term;
-    } else if (negate) {
-      if (const auto* unary = dynamic_cast<const UnaryOp*>(input->definition());
-          unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Neg) {
-        return self(self, unary->in(), false);
-      }
-      operands.push_back(IrBuilder::negExpr(input));
+      return true;
+    }
+    // Cancel matching addends without distributing the negation in emitted IR.
+    auto& addends = negate ? negative_addends : operands;
+    auto& opposite = negate ? operands : negative_addends;
+    auto cancelled = std::ranges::find_if(
+        opposite, [&](Val* term) { return input->sameAs(term); });
+    if (cancelled == opposite.end()) {
+      addends.push_back(input);
     } else {
-      operands.push_back(input);
+      opposite.erase(cancelled);
     }
     return true;
   };
@@ -2747,6 +2759,9 @@ Val* normalizeOperand(
             *op == BinaryOpType::Sub && i == 1)) {
       return value;
     }
+  }
+  for (auto* addend : negative_addends) {
+    operands.push_back(IrBuilder::negExpr(addend));
   }
   if (canonical_op == BinaryOpType::Add && (offset != 0 || operands.empty())) {
     operands.push_back(constant(offset));
