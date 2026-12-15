@@ -10,14 +10,41 @@
 #include <instrumentation.h>
 #include <ir/builder.h>
 #include <ir/utils.h>
+#include <kernel.h>
 #include <logical_domain_map.h>
+#include <multidevice/utils.h>
+#include <options.h>
+#include <scheduler/registry_utils.h>
 #include <val_graph.h>
 
 #include <device_lower/pass/replace_size.h>
 
+#include <algorithm>
+#include <limits>
+#include <set>
+
 namespace nvfuser {
 
 namespace {
+
+bool hasPlainInputSizes(const TensorView* tv) {
+  return tv->isFusionInput() && !tv->isCpuScalar() && !tv->hasDeviceMesh() &&
+      !isSharded(tv) &&
+      getShardedIterDomain(tv, ParallelType::Stream, DomainType::kAllocation) ==
+      nullptr &&
+      getLastDimAdjustment(tv->dtype()).isTrivial();
+}
+
+Val* logicalSize(TensorView* tensor, int64_t axis) {
+  return IrBuilder::getItemExpr(
+      IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tensor), "logical_size"),
+      axis);
+}
+
+bool bindsLogicalSize(const IterDomain* id) {
+  return !id->isStride() && (!id->isBroadcast() || id->hasExpandedExtent());
+}
+
 // Going to generate a map of tensor view root domain extents to reduce the
 // number used during lowering. For example if we have:
 //
@@ -136,7 +163,172 @@ std::unordered_map<Val*, Val*> getSimplificationMap(Fusion* fusion) {
   return simplification_map;
 }
 
+// Exact-mapped logical sizes share their extent after substitution. Keep
+// that equality for the individual metadata reads that may remain in KIR.
+void recordInputSizeEqualities(kir::Kernel* kernel) {
+  std::unordered_map<Val*, std::pair<TensorView*, int64_t>> first_axis;
+  for (auto* input : kernel->inputs()) {
+    auto* tensor = dynamic_cast<TensorView*>(input);
+    if (tensor == nullptr || !hasPlainInputSizes(tensor)) {
+      continue;
+    }
+    for (const auto& [axis, id] :
+         enumerate(TensorDomain::noReductions(tensor->getLogicalDomain()))) {
+      if (!bindsLogicalSize(id)) {
+        continue;
+      }
+      auto* extent = id->isBroadcast() ? id->expandedExtent() : id->extent();
+      // Named scalars can share an evaluator binding by name.
+      if (extent->dtype() != DataType::Index || extent->isA<NamedScalar>()) {
+        continue;
+      }
+      if (extent->isConst()) {
+        // Constant input extents are already checked by input binding.
+        kernel->assumeEqual(logicalSize(tensor, axis), extent);
+        continue;
+      }
+      const auto [it, inserted] = first_axis.try_emplace(extent, tensor, axis);
+      if (!inserted) {
+        const auto& [other_tensor, other_axis] = it->second;
+        kernel->assumeEqual(
+            logicalSize(tensor, axis), logicalSize(other_tensor, other_axis));
+      }
+    }
+  }
+}
+
+bool hasLocalShapes(Fusion* fusion) {
+  // Device and stream parallel types may propagate between tensors in lowering.
+  // Their local metadata need not describe the global logical domain.
+  return std::ranges::none_of(fusion->vals(), [](Val* value) {
+    auto* id = dynamic_cast<IterDomain*>(value);
+    return id != nullptr && (id->isDeviceDim() || id->isStream());
+  });
+}
+
+class TensorShapeAssumptions {
+ public:
+  TensorShapeAssumptions(Fusion* fusion, int64_t upper_limit)
+      : fusion_(fusion), upper_limit_(upper_limit) {}
+
+  void record(const std::vector<Val*>& shape, bool has_volume_bound = true) {
+    std::vector<Val*> factors;
+    for (auto* extent : shape) {
+      if (extent->isConstInt()) {
+        const auto size = extent->evaluate().as<int64_t>();
+        has_volume_bound &= size > 0;
+        if (size <= 1) {
+          continue;
+        }
+      } else if (positive_extents_.insert(extent).second) {
+        fusion_->assume(IrBuilder::leExpr(fusion_->oneVal(), extent));
+      }
+      factors.push_back(extent);
+    }
+
+    const auto symbolic = std::ranges::find_if(
+        factors, [](Val* extent) { return !extent->isConstInt(); });
+    if (!has_volume_bound || symbolic == factors.end() ||
+        !volumes_.insert(factors).second) {
+      return;
+    }
+
+    // These products describe the shape in the axioms. Starting with a
+    // symbolic factor avoids evaluating a product of literal extents.
+    auto* volume = *symbolic;
+    for (auto it = factors.begin(); it != factors.end(); ++it) {
+      if (it != symbolic) {
+        volume = IrBuilder::mulExpr(volume, *it);
+      }
+    }
+    fusion_->assume(
+        IrBuilder::leExpr(volume, IrBuilder::create<Val>(upper_limit_)));
+  }
+
+ private:
+  Fusion* fusion_;
+  int64_t upper_limit_;
+  std::unordered_set<Val*> positive_extents_;
+  std::set<std::vector<Val*>> volumes_;
+};
+
+void recordLogicalShapeAssumptions(kir::Kernel* kernel) {
+  if (!hasLocalShapes(kernel)) {
+    return;
+  }
+
+  TensorShapeAssumptions assumptions(
+      kernel, std::numeric_limits<int64_t>::max());
+  for (auto* tensor : kernel->allTvs()) {
+    if (tensor->isCpuScalar() || tensor->hasDeviceMesh() ||
+        !getLastDimAdjustment(tensor->dtype()).isTrivial()) {
+      continue;
+    }
+    std::vector<Val*> shape;
+    bool has_volume_bound = true;
+    for (auto* id : tensor->getLogicalDomain()) {
+      if (id->isReduction()) {
+        continue;
+      }
+      if (tensor->isFusionInput() && !bindsLogicalSize(id)) {
+        // An unexpanded input broadcast may use a nominal extent that
+        // does not bind the actual logical size.
+        has_volume_bound = false;
+      }
+      if (!id->isStride()) {
+        shape.push_back(id->getMaybeExpandedExtent());
+      }
+    }
+    assumptions.record(shape, has_volume_bound);
+
+    // Lowering can read input sizes directly as well as through the
+    // representative extents from exact mapping. Bind the same shape facts
+    // for the metadata it reads directly.
+    if (!hasPlainInputSizes(tensor) ||
+        isOptionEnabled(EnableOption::HostIrJit)) {
+      continue;
+    }
+    shape.clear();
+    for (const auto& [axis, id] :
+         enumerate(TensorDomain::noReductions(tensor->getLogicalDomain()))) {
+      if (id->isStride()) {
+        continue;
+      }
+      auto* extent = id->getMaybeExpandedExtent();
+      shape.push_back(
+          bindsLogicalSize(id) && !extent->isConstInt()
+              ? logicalSize(tensor, axis)
+              : extent);
+    }
+    assumptions.record(shape, has_volume_bound);
+  }
+}
+
 } // namespace
+
+void recordAutomaticIndex32ShapeAssumptions(Fusion* fusion) {
+  if (!hasLocalShapes(fusion)) {
+    return;
+  }
+
+  // The automatic index check walks each non-input tensor's dense logical
+  // axes. The largest linear offset is volume - 1, and the check leaves one
+  // bit of headroom in a signed int32_t.
+  constexpr int64_t max_volume = KernelIndexTypeCompute::maxInt32Index() + 1;
+  TensorShapeAssumptions assumptions(fusion, max_volume);
+  for (auto* tensor : fusion->allTvs()) {
+    if (tensor->isFusionInput()) {
+      continue;
+    }
+    std::vector<Val*> dense_shape;
+    for (auto* id : tensor->getLogicalDomain()) {
+      if (registry_utils::contributesToDenseIndex(id)) {
+        dense_shape.push_back(id->extent());
+      }
+    }
+    assumptions.record(dense_shape);
+  }
+}
 
 void replaceSymbolicSizes(Fusion* fusion) {
   FUSER_PERF_SCOPE("GpuLower::Lower::replaceSymbolicSizes");
@@ -193,9 +385,7 @@ void replaceSymbolicSizes(Fusion* fusion) {
       //  since FusionKernelRuntime will provide these as integer inputs
       if (tensor_dim_map.find(orig_size) == tensor_dim_map.end() &&
           !orig_size->isFusionInput()) {
-        tensor_dim_map[orig_size] = IrBuilder::getItemExpr(
-            IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
-            dim++);
+        tensor_dim_map[orig_size] = logicalSize(tv, dim++);
       } else {
         dim++;
       }
@@ -287,6 +477,10 @@ void replaceSymbolicSizes(Fusion* fusion) {
     for (IterDomain* id : *exact_id_group) {
       fusion->registerExactMapping(first_id, get_maybe_mutated(id));
     }
+  }
+  if (auto* kernel = dynamic_cast<kir::Kernel*>(fusion)) {
+    recordInputSizeEqualities(kernel);
+    recordLogicalShapeAssumptions(kernel);
   }
 }
 

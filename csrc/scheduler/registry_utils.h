@@ -15,6 +15,7 @@ class ComputeAtLogicalDomainMap;
 class ComputeAtMap;
 class ExpressionEvaluator;
 class KernelArgumentHolder;
+class IterDomain;
 
 namespace registry_utils {
 
@@ -59,6 +60,9 @@ bool reductionInterferingView(
     Fusion* fusion,
     const ComputeAtMap& ca_map,
     TensorView* reduction_reference);
+
+// Logical axes included in the dense offset used to select an index width.
+bool contributesToDenseIndex(const IterDomain* id);
 
 // Check inputs, outputs and intermediates
 // Intermediates are contiguous, so strides are not necessary

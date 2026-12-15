@@ -101,8 +101,10 @@ class IrContainer {
     return *axioms_;
   }
 
+  void assume(Val* condition);
   void assumePositive(Val* val);
   void assumeNonNegative(Val* val);
+  void assumeEqual(Val* lhs, Val* rhs);
 
  protected:
   static IrCloner copy(const IrContainer* from, IrContainer* to);

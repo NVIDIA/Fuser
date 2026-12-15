@@ -520,6 +520,17 @@ void scheduleTranspose(Fusion* fusion, const TransposeParams* tparams) {
 
   // split big dims so that we have enough dimensions available to merge with
   // inner-most dims to create the virtual inner-most dim
+  if (tparams->has_automatic_index32_bounds) {
+    // The heuristic splits a dimension that was large enough to complete
+    // the virtual tile. Its split factor is at most that dimension's extent.
+    for (const auto& [axis, factor] : tparams->split_before_tiling) {
+      auto* id = domain_map.getComputeAtMap().getConcreteMappedID(
+          reference1->axis(axis), IdMappingMode::EXACT);
+      auto* extent = id->extent();
+      fusion->assume(IrBuilder::leExpr(
+          IrBuilder::create<Val>(factor, extent->dtype()), extent));
+    }
+  }
   scheduler_utils::splitDims(reference1, tparams->split_before_tiling);
 
   // prepare all dimensions in merge order for group1
