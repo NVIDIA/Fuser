@@ -1667,9 +1667,8 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulProjectsPackedProductBounds) {
         IrBuilder::geExpr(numerator, kernel.zeroVal())};
     kernel.assumePositive(size);
     if (cap != 0) {
-      kernel.assume(
-          IrBuilder::leExpr(
-              IrBuilder::mulExpr(four, sum), IrBuilder::create<Val>(cap)));
+      kernel.assume(IrBuilder::leExpr(
+          IrBuilder::mulExpr(four, sum), IrBuilder::create<Val>(cap)));
     }
 
     auto* rewritten = simplifyExpr(predicate, {}, assumptions);
@@ -1705,8 +1704,7 @@ TEST(ExprSimplifierCpuTest, ProvesNonnegativeQuotientWithPackedProductDivisor) {
     EXPECT_FALSE(simplifyExpr(predicate, {}, assumptions)->isTrue());
   }
 
-  kernel.assume(
-      IrBuilder::leExpr(denominator, IrBuilder::create<Val>(64L)));
+  kernel.assume(IrBuilder::leExpr(denominator, IrBuilder::create<Val>(64L)));
   for (auto* result : {quotient, ceiling, remainder}) {
     auto* predicate = IrBuilder::geExpr(result, zero);
     EXPECT_TRUE(simplifyExpr(predicate, {}, assumptions)->isTrue());
@@ -1744,11 +1742,9 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulBoundsPositiveSumFactors) {
     };
     kernel.assumePositive(rows);
     kernel.assumePositive(columns);
-    kernel.assume(
-        IrBuilder::leExpr(
-            IrBuilder::mulExpr(padded(rows), padded(columns)),
-            IrBuilder::create<Val>(
-                int64_t{std::numeric_limits<int32_t>::max()})));
+    kernel.assume(IrBuilder::leExpr(
+        IrBuilder::mulExpr(padded(rows), padded(columns)),
+        IrBuilder::create<Val>(int64_t{std::numeric_limits<int32_t>::max()})));
 
     const std::vector<Val*> assumptions{
         IrBuilder::geExpr(linear_index, kernel.zeroVal())};
@@ -1854,11 +1850,9 @@ TEST_F(ExprSimplifierTest, PredicateDivToMulMatchesReorderedMinFactors) {
   kernel.assumePositive(b);
   kernel.assumePositive(depth);
   kernel.assumePositive(width);
-  kernel.assume(
-      IrBuilder::leExpr(
-          IrBuilder::mulExpr(
-              IrBuilder::mulExpr(capped_area, depth), padded_width),
-          IrBuilder::create<Val>(std::numeric_limits<int64_t>::max())));
+  kernel.assume(IrBuilder::leExpr(
+      IrBuilder::mulExpr(IrBuilder::mulExpr(capped_area, depth), padded_width),
+      IrBuilder::create<Val>(std::numeric_limits<int64_t>::max())));
 
   auto* divisor = IrBuilder::ceilDivExpr(padded_width, index(2));
   auto* predicate = IrBuilder::ltExpr(
@@ -1966,9 +1960,8 @@ TEST_F(ExprSimplifierTest, PackedLogicalMinDoesNotBoundItsInput) {
       IrBuilder::ltExpr(IrBuilder::divExpr(numerator, divisor), two);
   kernel.assumePositive(size);
   kernel.assumePositive(divisor);
-  kernel.assume(
-      IrBuilder::leExpr(
-          IrBuilder::mulExpr(two, divisor), IrBuilder::create<Val>(32L)));
+  kernel.assume(IrBuilder::leExpr(
+      IrBuilder::mulExpr(two, divisor), IrBuilder::create<Val>(32L)));
 
   EXPECT_TRUE(
       simplifyExpr(

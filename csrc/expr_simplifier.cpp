@@ -2290,17 +2290,16 @@ std::optional<int64_t> constantBound(
       }
       result = std::min(*result, *bound);
     }
-  } else if (
-      auto* unary = dynamic_cast<UnaryOp*>(value->definition());
-      unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
-      value->dtype() == DataType::Int && unary->in()->isIntegralScalar() &&
-      !isUnsignedIntegralType(unary->in()->dtype())) {
+  } else if (auto* unary = dynamic_cast<UnaryOp*>(value->definition());
+             unary != nullptr && unary->getUnaryOpType() == UnaryOpType::Cast &&
+             value->dtype() == DataType::Int &&
+             unary->in()->isIntegralScalar() &&
+             !isUnsignedIntegralType(unary->in()->dtype())) {
     result = constantBound(unary->in(), upper, context, options);
-  } else if (
-      auto* binary = dynamic_cast<BinaryOp*>(value->definition());
-      binary != nullptr &&
-      (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv ||
-       op == BinaryOpType::Mod)) {
+  } else if (auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+             binary != nullptr &&
+             (op == BinaryOpType::Div || op == BinaryOpType::CeilDiv ||
+              op == BinaryOpType::Mod)) {
     auto* denominator = binary->rhs();
     const bool is_literal = denominator->isConst() &&
         denominator->isIntegralScalar() &&
@@ -2619,9 +2618,8 @@ Val* normalizeOperand(
   }
   // Unresolved Index must still permit Index32 lowering. Keep the magnitude
   // of new literals representable before a unary minus is applied.
-  const auto max = dtype == DataType::Int
-      ? std::numeric_limits<int64_t>::max()
-      : std::numeric_limits<int32_t>::max();
+  const auto max = dtype == DataType::Int ? std::numeric_limits<int64_t>::max()
+                                          : std::numeric_limits<int32_t>::max();
   const auto constant = [&](int64_t number) {
     return IrBuilder::create<Val>(number, value->dtype());
   };
@@ -2694,10 +2692,8 @@ Val* normalizeOperand(
   }
 
   const auto canonical_op = *op == BinaryOpType::Sub ? BinaryOpType::Add : *op;
-  if (canonical_op != BinaryOpType::Add &&
-      canonical_op != BinaryOpType::Mul &&
-      canonical_op != BinaryOpType::Min &&
-      canonical_op != BinaryOpType::Max) {
+  if (canonical_op != BinaryOpType::Add && canonical_op != BinaryOpType::Mul &&
+      canonical_op != BinaryOpType::Min && canonical_op != BinaryOpType::Max) {
     return value;
   }
   std::vector<Val*> operands;
@@ -2763,8 +2759,8 @@ Val* normalizeOperand(
   if (canonical_op == BinaryOpType::Mul && all_literals) {
     // A constant product can be folded only if the original partial
     // products fit. Flattening may hide an overflow next to a zero factor.
-    const auto evaluate = [&](const auto& self, Val* term)
-        -> std::optional<int64_t> {
+    const auto evaluate = [&](const auto& self,
+                              Val* term) -> std::optional<int64_t> {
       if (arithmeticOp(term->definition()) != BinaryOpType::Mul ||
           resolveIndexDtype(term->dtype(), value->container()) != dtype) {
         auto* literal = normalize_input(term);
@@ -2826,8 +2822,8 @@ bool sameProductFactor(Val* lhs, Val* rhs, const Context& context) {
   const auto* right = rhs->definition();
   const auto dtype = resolveIndexDtype(lhs->dtype(), lhs->container());
   const auto op = arithmeticOp(left);
-  if (!op || op != arithmeticOp(right) ||
-      !emitsSignedInteger(lhs, dtype) || !emitsSignedInteger(rhs, dtype) ||
+  if (!op || op != arithmeticOp(right) || !emitsSignedInteger(lhs, dtype) ||
+      !emitsSignedInteger(rhs, dtype) ||
       left->inputs().size() != right->inputs().size()) {
     return false;
   }

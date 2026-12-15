@@ -1255,9 +1255,8 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
           PolymorphicValue(0L));
     };
     auto* equality = IrBuilder::eqExpr(raw_size(1), raw_size(0));
-    EXPECT_TRUE(std::ranges::any_of(kernel->axioms(), [&](Val* axiom) {
-      return axiom->sameAs(equality);
-    }));
+    EXPECT_TRUE(std::ranges::any_of(
+        kernel->axioms(), [&](Val* axiom) { return axiom->sameAs(equality); }));
     EXPECT_TRUE(simplifyExpr(equality)->isTrue());
   };
 
@@ -1349,8 +1348,7 @@ TEST_F(ReshapeTest, AutomaticIndex32ShapeAssumptionsOnKernelReuse) {
 
   // Across input IDs the forced-width path skips the automatic range
   // selection, so matching index types alone cannot justify kernel reuse.
-  EXPECT_EQ(
-      runtime->getMaybeHeuristicsFor(args, PrimDataType::Int32), nullptr);
+  EXPECT_EQ(runtime->getMaybeHeuristicsFor(args, PrimDataType::Int32), nullptr);
 }
 
 TEST_F(ReshapeTest, ExpandFlatten) {
