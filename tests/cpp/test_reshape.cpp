@@ -13,6 +13,8 @@
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <c10/cuda/CUDAStream.h>
 
 #include "codegen.h"
@@ -1255,6 +1257,14 @@ TEST_F(ReshapeTest, ExpandFlatten) {
 
   testValidate(
       executor_cache.fusion(), cg_outputs, {input}, __LINE__, __FILE__);
+
+  // A zero-stride input exercises the last representable flattened extent
+  // without allocating storage for that logical dimension.
+  constexpr int64_t limit = std::numeric_limits<int64_t>::max() / 8;
+  auto storage = at::empty({1}, options);
+  auto empty = storage.as_strided({0, limit, 1}, {0, 0, 0});
+  auto empty_outputs = executor_cache.runFusionWithInputs({empty});
+  EXPECT_EQ(empty_outputs[0].as<at::Tensor>().numel(), 0);
 }
 
 TEST_F(ReshapeTest, IllegalReductionFlatten) {
