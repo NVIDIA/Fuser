@@ -711,6 +711,10 @@ getGmemAllocDomain(TensorView* gmem_tv) {
     }
     int64_t pos = std::distance(gmem_alloc_dom.begin(), it);
     auto stride = IrBuilder::getItemExpr(alloc_strides, pos);
+    if (gmem_tv->kernel()->indexType() == DataType::Int &&
+        getLastDimAdjustment(gmem_tv->dtype()).isTrivial()) {
+      gmem_tv->fusion()->assumeNonNegative(stride);
+    }
     allocation_domain.emplace_back(
         id_graph.toGroup(id), gmem_tv->getContiguity().at(pos).value(), stride);
   }

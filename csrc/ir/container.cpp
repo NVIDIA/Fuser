@@ -349,6 +349,12 @@ void IrContainer::lazyInitAxioms() {
   }
 }
 
+void IrContainer::assume(Val* condition) {
+  NVF_ERROR(condition->container() == parent() && condition->isABool());
+  lazyInitAxioms();
+  axioms_->push_back(condition);
+}
+
 void IrContainer::assumePositive(Val* val) {
   NVF_ERROR(val->container() == this->parent());
   lazyInitAxioms();
@@ -359,6 +365,13 @@ void IrContainer::assumeNonNegative(Val* val) {
   NVF_ERROR(val->container() == this->parent());
   lazyInitAxioms();
   axioms_->emplace_back(IrBuilder::geExpr(val, zeroVal()));
+}
+
+void IrContainer::assumeEqual(Val* lhs, Val* rhs) {
+  NVF_ERROR(lhs->container() == this->parent());
+  NVF_ERROR(rhs->container() == this->parent());
+  lazyInitAxioms();
+  axioms_->emplace_back(IrBuilder::eqExpr(lhs, rhs));
 }
 
 void IrContainer::removeStatementsCreatedAfter(

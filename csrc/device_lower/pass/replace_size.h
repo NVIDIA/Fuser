@@ -21,4 +21,8 @@ namespace nvfuser {
 // tensors to reference the runtime structure containing sizes.
 void replaceSymbolicSizes(Fusion*);
 
+// Records the volume bounds of the non-input logical axes checked by
+// automatic Index32 selection, before scheduling changes the fusion.
+void recordAutomaticIndex32ShapeAssumptions(Fusion*);
+
 } // namespace nvfuser

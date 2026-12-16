@@ -42,9 +42,14 @@ Val* getStrideOfGlobalMemoryTensor(TensorView* tv, int64_t alloc_dim) {
 
   NVF_ERROR(stride_dim != -1);
 
-  return IrBuilder::getItemExpr(
+  auto* stride = IrBuilder::getItemExpr(
       IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "alloc_stride"),
       stride_dim);
+  if (tv->kernel()->indexType() == DataType::Int &&
+      getLastDimAdjustment(tv->dtype()).isTrivial()) {
+    tv->fusion()->assumeNonNegative(stride);
+  }
+  return stride;
 }
 
 // Preparing allocation info for indexing. Because of broadcasting,
