@@ -20,6 +20,7 @@
 #include "codegen.h"
 #include "device_lower/analysis/divisible_split.h"
 #include "device_lower/lower2device.h"
+#include "device_lower/pass/replace_size.h"
 #include "disjoint_set.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
@@ -1229,6 +1230,33 @@ TEST_F(ReshapeTest, ReshapeVectorize) {
       NVF_CHECK(hasVectorization(c));
     }
   }
+}
+
+// Exercise the fact recorder directly before it is wired into compilation.
+TEST_F(ReshapeTest, LogicalShapeAssumptions) {
+  EnableOptionsGuard enable_options;
+  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+  Fusion fusion;
+  FusionGuard guard(&fusion);
+  auto* input = makeContigTensor(3);
+  fusion.addInput(input);
+  fusion.addOutput(cos(sin(input)));
+
+  kir::Kernel kernel(&fusion, PrimDataType::Int32);
+  FusionGuard kernel_guard(&kernel);
+  recordAutomaticIndex32ShapeAssumptions(&kernel);
+  replaceSymbolicSizes(&kernel);
+
+  const auto& axes =
+      kernel.outputs().front()->as<TensorView>()->getLogicalDomain();
+  auto* volume = IrBuilder::mulExpr(
+      IrBuilder::mulExpr(axes.at(0)->extent(), axes.at(1)->extent()),
+      axes.at(2)->extent());
+  auto* limit =
+      IrBuilder::create<Val>(KernelIndexTypeCompute::maxInt32Index() + 1);
+  auto* upper = IrBuilder::leExpr(volume, limit);
+  EXPECT_TRUE(std::ranges::any_of(
+      kernel.axioms(), [&](Val* axiom) { return axiom->sameAs(upper); }));
 }
 
 TEST_F(ReshapeTest, ExpandFlatten) {

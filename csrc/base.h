@@ -509,11 +509,12 @@ class DebugPrintScope {
 // different tensors and without needing to pass an allocated
 // vector of size+stride
 class KernelIndexTypeCompute {
-  // Save 1 more bit besides the sign bit to be conservative
-  static constexpr int64_t most_positive_int32_index =
-      std::numeric_limits<int>::max() / 2;
-
  public:
+  // Save one more bit besides the sign bit.
+  static constexpr int64_t maxInt32Index() {
+    return std::numeric_limits<int32_t>::max() / 2;
+  }
+
   // Updates counters and returns current reqd mode
   inline PrimDataType addDim(int64_t size, int64_t stride) {
     if (size > 1) {
@@ -527,7 +528,7 @@ class KernelIndexTypeCompute {
   }
 
   inline PrimDataType getType() const {
-    if (tensor_most_positive_index_ > most_positive_int32_index) {
+    if (tensor_most_positive_index_ > maxInt32Index()) {
       return PrimDataType::Int;
     } else {
       return PrimDataType::Int32;
