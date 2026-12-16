@@ -163,9 +163,81 @@ std::unordered_map<Val*, Val*> getSimplificationMap(Fusion* fusion) {
   return simplification_map;
 }
 
+// The host value of a signed 32-bit kernel argument appears only in facts.
+// The existing lowered value still denotes the argument after packing.
+class LogicalShapeValues {
+ public:
+  explicit LogicalShapeValues(kir::Kernel* kernel) : kernel_(kernel) {
+    for (auto* input : kernel_->inputs()) {
+      if (input->isScalar()) {
+        logicalValue(input);
+      }
+    }
+    for (auto* value : kernel_->deterministic_vals()) {
+      if (ir_utils::isTensorSize(value) || ir_utils::isTensorStride(value)) {
+        logicalValue(value);
+      }
+    }
+  }
+
+  Val* logicalValue(Val* value) {
+    if (const auto it = logical_values_.find(value);
+        it != logical_values_.end()) {
+      return it->second;
+    }
+    const bool is_size_read = ir_utils::isTensorSize(value);
+    const bool is_metadata_read =
+        is_size_read || ir_utils::isTensorStride(value);
+    if (!is_metadata_read && !value->isFusionInput()) {
+      return value;
+    }
+    if (is_metadata_read) {
+      const auto* item = value->definition()->as<GetItem>();
+      const auto* field = item->array()->definition()->as<GetAttr>();
+      const auto* metadata = field->struct_()->definition()->as<GetMetaData>();
+      // The ABI can adjust sub-byte sizes or strides after narrowing.
+      if (!getLastDimAdjustment(metadata->in()->dtype()).isTrivial()) {
+        return value;
+      }
+      // Repeated reads of the same metadata field denote a single host value.
+      for (auto* read : metadata_reads_) {
+        if (value->sameAs(read)) {
+          auto* logical = logical_values_.at(read);
+          logical_values_.emplace(value, logical);
+          return logical;
+        }
+      }
+    }
+
+    auto* logical = value;
+    if (value->dtype() == DataType::Int32 ||
+        (value->dtype() == DataType::Index &&
+         kernel_->indexType() == DataType::Int32)) {
+      logical = IrBuilder::create<Val>(DataType::Int);
+      kernel_->assumeEqual(
+          value, IrBuilder::maybeCastExpr(value->dtype(), logical));
+    }
+    logical_values_.emplace(value, logical);
+    if (is_metadata_read) {
+      metadata_reads_.push_back(value);
+    }
+    if (is_size_read) {
+      kernel_->assumeNonNegative(logical);
+    }
+    return logical;
+  }
+
+ private:
+  kir::Kernel* kernel_;
+  std::unordered_map<Val*, Val*> logical_values_;
+  std::vector<Val*> metadata_reads_;
+};
+
 // Exact-mapped logical sizes share their extent after substitution. Keep
-// that equality for the individual metadata reads that may remain in KIR.
-void recordInputSizeEqualities(kir::Kernel* kernel) {
+// that equality for the individual metadata reads and their logical values.
+void recordInputSizeEqualities(
+    kir::Kernel* kernel,
+    LogicalShapeValues& logical_values) {
   std::unordered_map<Val*, std::pair<TensorView*, int64_t>> first_axis;
   for (auto* input : kernel->inputs()) {
     auto* tensor = dynamic_cast<TensorView*>(input);
@@ -184,14 +256,28 @@ void recordInputSizeEqualities(kir::Kernel* kernel) {
       }
       if (extent->isConst()) {
         // Constant input extents are already checked by input binding.
-        kernel->assumeEqual(logicalSize(tensor, axis), extent);
+        auto* size = logicalSize(tensor, axis);
+        kernel->assumeEqual(size, extent);
+        auto* logical = logical_values.logicalValue(size);
+        if (logical->dtype() == DataType::Int) {
+          kernel->assumeEqual(
+              logical,
+              IrBuilder::create<Val>(extent->value(), logical->dtype()));
+        }
         continue;
       }
       const auto [it, inserted] = first_axis.try_emplace(extent, tensor, axis);
       if (!inserted) {
         const auto& [other_tensor, other_axis] = it->second;
-        kernel->assumeEqual(
-            logicalSize(tensor, axis), logicalSize(other_tensor, other_axis));
+        auto* size = logicalSize(tensor, axis);
+        auto* other_size = logicalSize(other_tensor, other_axis);
+        kernel->assumeEqual(size, other_size);
+        auto* logical = logical_values.logicalValue(size);
+        auto* other_logical = logical_values.logicalValue(other_size);
+        if (logical->dtype() == DataType::Int &&
+            other_logical->dtype() == DataType::Int) {
+          kernel->assumeEqual(logical, other_logical);
+        }
       }
     }
   }
@@ -252,7 +338,9 @@ class TensorShapeAssumptions {
   std::set<std::vector<Val*>> volumes_;
 };
 
-void recordLogicalShapeAssumptions(kir::Kernel* kernel) {
+void recordLogicalShapeAssumptions(
+    kir::Kernel* kernel,
+    LogicalShapeValues& logical_values) {
   if (!hasLocalShapes(kernel)) {
     return;
   }
@@ -276,7 +364,8 @@ void recordLogicalShapeAssumptions(kir::Kernel* kernel) {
         has_volume_bound = false;
       }
       if (!id->isStride()) {
-        shape.push_back(id->getMaybeExpandedExtent());
+        shape.push_back(
+            logical_values.logicalValue(id->getMaybeExpandedExtent()));
       }
     }
     assumptions.record(shape, has_volume_bound);
@@ -295,10 +384,10 @@ void recordLogicalShapeAssumptions(kir::Kernel* kernel) {
         continue;
       }
       auto* extent = id->getMaybeExpandedExtent();
-      shape.push_back(
-          bindsLogicalSize(id) && !extent->isConstInt()
-              ? logicalSize(tensor, axis)
-              : extent);
+      auto* size = bindsLogicalSize(id) && !extent->isConstInt()
+          ? logicalSize(tensor, axis)
+          : extent;
+      shape.push_back(logical_values.logicalValue(size));
     }
     assumptions.record(shape, has_volume_bound);
   }
@@ -479,7 +568,9 @@ void replaceSymbolicSizes(Fusion* fusion) {
     }
   }
   if (auto* kernel = dynamic_cast<kir::Kernel*>(fusion)) {
-    recordInputSizeEqualities(kernel);
+    LogicalShapeValues logical_values(kernel);
+    recordInputSizeEqualities(kernel, logical_values);
+    recordLogicalShapeAssumptions(kernel, logical_values);
   }
 }
 

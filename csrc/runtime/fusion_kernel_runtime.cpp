@@ -9,6 +9,7 @@
 
 #include <c10/cuda/CUDAGuard.h>
 
+#include "device_lower/pass/replace_size.h"
 #include "fusion.h"
 #include "fusion_profiler.h"
 #include "fusion_segmenter.h"
@@ -467,7 +468,11 @@ std::unique_ptr<HeuristicParamsList> FusionKernelRuntime::getMaybeHeuristicsFor(
     const auto group_id = group_to_run->groupId();
     if (heuristics_ != nullptr) {
       const auto& previous = heuristics_->at(group_id);
-      if (!heuristic_params->sameAs(previous.get())) {
+      // Forced selection bypasses the bounds used by the automatically
+      // selected kernel. Keep the bounds associated with its input shapes.
+      if ((previous->has_automatic_index32_bounds &&
+           !heuristic_params->has_automatic_index32_bounds) ||
+          !heuristic_params->sameAs(previous.get())) {
         return nullptr;
       }
     }
@@ -634,6 +639,9 @@ void FusionKernelRuntime::compileKernel(
     fusion_to_run->printMath();
   }
   FusionGuard fg(fusion_to_run.get());
+  if (heuristic_params->has_automatic_index32_bounds) {
+    recordAutomaticIndex32ShapeAssumptions(fusion_to_run.get());
+  }
   if (auto_schedule_) {
     SchedulerEntry::makeSchedulerInstance(heuristic_params->scheduler_type)
         ->schedule(fusion_to_run.get(), heuristic_params);

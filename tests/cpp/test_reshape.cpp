@@ -1233,7 +1233,29 @@ TEST_F(ReshapeTest, ReshapeVectorize) {
   }
 }
 
-// Exercise the fact recorder directly before it is wired into compilation.
+namespace {
+
+Val* getLogicalValue(kir::Kernel* kernel, Val* emitted) {
+  for (auto* axiom : kernel->axioms()) {
+    const auto* equality = dynamic_cast<const BinaryOp*>(axiom->definition());
+    if (equality == nullptr ||
+        equality->getBinaryOpType() != BinaryOpType::Eq ||
+        !equality->lhs()->sameAs(emitted) ||
+        equality->rhs()->dtype() != emitted->dtype()) {
+      continue;
+    }
+    const auto* cast =
+        dynamic_cast<const UnaryOp*>(equality->rhs()->definition());
+    if (cast != nullptr && cast->getUnaryOpType() == UnaryOpType::Cast &&
+        cast->in()->dtype() == DataType::Int) {
+      return cast->in();
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
 TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
   EnableOptionsGuard enable_options;
   EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
@@ -1255,10 +1277,28 @@ TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
           IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
           PolymorphicValue(0L));
     };
-    auto* equality = IrBuilder::eqExpr(raw_size(1), raw_size(0));
-    EXPECT_TRUE(std::ranges::any_of(
-        kernel->axioms(), [&](Val* axiom) { return axiom->sameAs(equality); }));
-    EXPECT_TRUE(simplifyExpr(equality)->isTrue());
+    EXPECT_EQ(kernel->indexType(), index_type);
+    auto* first_size = raw_size(0);
+    auto* second_size = raw_size(1);
+    const auto check_equality = [&](Val* lhs, Val* rhs) {
+      auto* equality = IrBuilder::eqExpr(lhs, rhs);
+      EXPECT_TRUE(std::ranges::any_of(kernel->axioms(), [&](Val* axiom) {
+        return axiom->sameAs(equality);
+      }));
+      EXPECT_TRUE(simplifyExpr(equality)->isTrue());
+    };
+    check_equality(second_size, first_size);
+    if (index_type == PrimDataType::Int32) {
+      auto* first_logical = getLogicalValue(kernel, first_size);
+      auto* second_logical = getLogicalValue(kernel, second_size);
+      ASSERT_NE(first_logical, nullptr);
+      ASSERT_NE(second_logical, nullptr);
+      EXPECT_NE(first_logical, second_logical);
+      check_equality(second_logical, first_logical);
+    } else {
+      EXPECT_EQ(getLogicalValue(kernel, first_size), nullptr);
+      EXPECT_EQ(getLogicalValue(kernel, second_size), nullptr);
+    }
   };
 
   check(PrimDataType::Int);
@@ -1278,21 +1318,100 @@ TEST_F(ReshapeTest, LogicalShapeAssumptions) {
   fusion.addInput(input);
   fusion.addOutput(cos(sin(input)));
 
-  kir::Kernel kernel(&fusion, PrimDataType::Int32);
-  FusionGuard kernel_guard(&kernel);
-  recordAutomaticIndex32ShapeAssumptions(&kernel);
-  replaceSymbolicSizes(&kernel);
+  const auto check_bounds = [](kir::Kernel* kernel,
+                               bool local_shape,
+                               bool automatic_index32) {
+    FusionGuard kernel_guard(kernel);
+    const auto has_axiom =
+        [&](Val* condition) {
+          return std::ranges::any_of(kernel->axioms(), [&](Val* axiom) {
+            return axiom->sameAs(condition);
+          });
+        };
+    const auto& axes =
+        kernel->outputs().front()->as<TensorView>()->getLogicalDomain();
+    std::vector<Val*> logical_extents;
+    for (auto* axis : axes) {
+      auto* logical = axis->extent();
+      if (kernel->indexType() == PrimDataType::Int32) {
+        logical = getLogicalValue(kernel, axis->extent());
+        ASSERT_NE(logical, nullptr);
+      }
+      EXPECT_EQ(
+          has_axiom(IrBuilder::leExpr(kernel->oneVal(), logical)), local_shape);
+      logical_extents.push_back(logical);
+    }
+    auto* logical_volume = IrBuilder::mulExpr(
+        IrBuilder::mulExpr(logical_extents.at(0), logical_extents.at(1)),
+        logical_extents.at(2));
+    auto* dense_volume = IrBuilder::mulExpr(
+        IrBuilder::mulExpr(axes.at(0)->extent(), axes.at(1)->extent()),
+        axes.at(2)->extent());
+    auto* max_int64 =
+        IrBuilder::create<Val>(std::numeric_limits<int64_t>::max());
+    auto* max_dense_index32 =
+        IrBuilder::create<Val>(KernelIndexTypeCompute::maxInt32Index() + 1);
+    EXPECT_EQ(
+        has_axiom(IrBuilder::leExpr(logical_volume, max_int64)), local_shape);
+    EXPECT_EQ(
+        has_axiom(IrBuilder::leExpr(dense_volume, max_dense_index32)),
+        automatic_index32);
+  };
 
-  const auto& axes =
-      kernel.outputs().front()->as<TensorView>()->getLogicalDomain();
-  auto* volume = IrBuilder::mulExpr(
-      IrBuilder::mulExpr(axes.at(0)->extent(), axes.at(1)->extent()),
-      axes.at(2)->extent());
-  auto* limit =
-      IrBuilder::create<Val>(KernelIndexTypeCompute::maxInt32Index() + 1);
-  auto* upper = IrBuilder::leExpr(volume, limit);
-  EXPECT_TRUE(std::ranges::any_of(
-      kernel.axioms(), [&](Val* axiom) { return axiom->sameAs(upper); }));
+  for (auto index_type : {PrimDataType::Int, PrimDataType::Int32}) {
+    GpuLower lowered(&fusion, {.index_type = index_type});
+    EXPECT_EQ(lowered.kernel()->indexType(), index_type);
+    check_bounds(lowered.kernel(), true, false);
+  }
+
+  {
+    kir::Kernel kernel(&fusion, PrimDataType::Int32);
+    FusionGuard kernel_guard(&kernel);
+    recordAutomaticIndex32ShapeAssumptions(&kernel);
+    replaceSymbolicSizes(&kernel);
+    check_bounds(&kernel, true, true);
+  }
+
+  for (auto parallel_type :
+       {ParallelType::Serial, ParallelType::DIDx, ParallelType::Stream}) {
+    kir::Kernel kernel(&fusion, PrimDataType::Int);
+    FusionGuard kernel_guard(&kernel);
+    // Before propagation, only the intermediate tensor has this annotation.
+    auto* intermediate =
+        kernel.outputs().front()->definition()->input(0)->as<TensorView>();
+    intermediate->axis(0)->parallelize(parallel_type);
+    replaceSymbolicSizes(&kernel);
+    check_bounds(&kernel, parallel_type == ParallelType::Serial, false);
+  }
+}
+
+TEST_F(ReshapeTest, AutomaticIndex32ShapeAssumptionsOnKernelReuse) {
+  auto fusion = std::make_unique<Fusion>();
+  FusionGuard guard(fusion.get());
+  auto* input = makeContigTensor(2);
+  fusion->addInput(input);
+  fusion->addOutput(sin(input));
+
+  const KernelArgumentHolder args(
+      at::ones({24, 32}, at::TensorOptions().device(at::kCUDA)));
+  FusionExecutorCache cache(std::move(fusion));
+  cache.runFusionWithInputs(args);
+  auto* runtime = cache.getMostRecentKernelRuntime();
+  ASSERT_EQ(runtime->getIndexType(), PrimDataType::Int32);
+  EXPECT_NE(runtime->getMaybeHeuristicsFor(args), nullptr);
+
+  // Across input IDs the forced-width path skips the automatic range
+  // selection, so matching index types alone cannot justify kernel reuse.
+  EXPECT_EQ(runtime->getMaybeHeuristicsFor(args, PrimDataType::Int32), nullptr);
+
+  FusionExecutorCache forced_cache(std::make_unique<Fusion>(*cache.fusion()));
+  forced_cache.runFusionWithInputs(args, PrimDataType::Int32);
+  auto* forced_runtime = forced_cache.getMostRecentKernelRuntime();
+  ASSERT_EQ(forced_runtime->getIndexType(), PrimDataType::Int32);
+
+  // A forced-width kernel has no automatic shape bounds. Automatic
+  // selection can reuse it when the scheduler's parameters still match.
+  EXPECT_NE(forced_runtime->getMaybeHeuristicsFor(args), nullptr);
 }
 
 TEST_F(ReshapeTest, ExpandFlatten) {
