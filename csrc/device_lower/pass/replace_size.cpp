@@ -478,6 +478,9 @@ void replaceSymbolicSizes(Fusion* fusion) {
       fusion->registerExactMapping(first_id, get_maybe_mutated(id));
     }
   }
+  if (auto* kernel = dynamic_cast<kir::Kernel*>(fusion)) {
+    recordInputSizeEqualities(kernel);
+  }
 }
 
 } // namespace nvfuser

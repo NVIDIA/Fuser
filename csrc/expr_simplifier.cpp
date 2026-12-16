@@ -9,16 +9,19 @@
 
 #include <debug.h>
 #include <device_lower/pass/magic_zero.h>
+#include <disjoint_set.h>
 #include <ir/all_nodes.h>
 #include <ir/builder.h>
 #include <ir/cloner.h>
 #include <ir/iostream.h>
 #include <ir/utils.h>
+#include <kernel.h>
 #include <options.h>
 #include "base.h"
 
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <numeric>
@@ -160,6 +163,13 @@ namespace assoc_comm {
 Val* flatten(Val* value);
 } // namespace assoc_comm
 
+namespace prove {
+DataType resolveIndexDtype(DataType dtype, const Fusion* fusion);
+bool isNarrowedInput(Val* value);
+bool dependsOnNarrowedInput(Val* value);
+bool emitsSignedInteger(Val* value, DataType expected);
+} // namespace prove
+
 // An ordered mapping of variable -> VarInfo
 class Context {
  public:
@@ -182,26 +192,30 @@ class Context {
       var_order_.emplace_back(var);
       var_set_.emplace(var);
     }
-    // decompose a && b in assumptions as a and b
-    const auto& axioms = FusionGuard::getCurFusion()->axioms();
-    assumptions.insert(assumptions.end(), axioms.begin(), axioms.end());
-    while (!assumptions.empty()) {
-      auto back = assumptions.back();
-      assumptions.pop_back();
-      auto bop = dynamic_cast<BinaryOp*>(back->definition());
-      if (bop == nullptr ||
-          bop->getBinaryOpType() != BinaryOpType::LogicalAnd) {
-        assume(back);
-      } else {
-        assumptions.push_back(bop->lhs());
-        assumptions.push_back(bop->rhs());
-      }
-    }
-
+    assumeAll(FusionGuard::getCurFusion()->axioms(), false);
+    assumeAll(std::move(assumptions), true);
     validateConsistency();
   }
 
-  void validateConsistency() const {
+  void validateConsistency() {
+    for (const auto& set : equalities_.disjointSets()) {
+      Val* literal = nullptr;
+      for (auto* member : *set) {
+        if (!member->isConst()) {
+          continue;
+        }
+        NVF_ERROR(
+            literal == nullptr || literal->value() == member->value(),
+            "Found conflicting scalar equality assumptions: ",
+            literal == nullptr ? "" : literal->toString(),
+            " and ",
+            member->toString());
+        literal = member;
+      }
+      if (literal != nullptr) {
+        equality_literals_.emplace(set.get(), literal);
+      }
+    }
     // Check for obvious contradictions. Could have helped debugging #1572.
     // Let me know if there's a subquadratic way to check this. `Val*` equality
     // was't sufficient, so I had to call `sameAs` instead.
@@ -262,14 +276,146 @@ class Context {
     return less_equal_;
   }
 
+  bool areEqual(Val* lhs, Val* rhs) const {
+    if (lhs->sameAs(rhs)) {
+      return true;
+    }
+    const auto* lhs_set = equivalentValues(lhs);
+    return lhs_set != nullptr && lhs_set == equivalentValues(rhs);
+  }
+
+  const VectorOfUniqueEntries<Val*>* equivalentValues(Val* value) const {
+    if (equalities_.size() == 0) {
+      return nullptr;
+    }
+    const auto exact = equalities_.find(value);
+    if (exact != equalities_.end()) {
+      return exact->second.get();
+    }
+    const auto cached = equality_lookup_.find(value);
+    if (cached != equality_lookup_.end()) {
+      return cached->second;
+    }
+    auto* member = findEqualityOperand(value);
+    const auto* set =
+        member == nullptr ? nullptr : &equalities_.getDisjointSetOf(member);
+    equality_lookup_.emplace(value, set);
+    return set;
+  }
+
+  Val* equalConstant(Val* value) const {
+    const auto* set = equivalentValues(value);
+    if (set != nullptr) {
+      const auto literal = equality_literals_.find(set);
+      if (literal != equality_literals_.end()) {
+        return literal->second;
+      }
+    }
+    return value;
+  }
+
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_than_cache_;
   mutable std::unordered_map<std::pair<Val*, Val*>, bool> less_equal_cache_;
 
  private:
-  void assume(Val* a) {
+  static bool compatibleEqualityOperands(Val* lhs, Val* rhs) {
+    if (lhs->container() != rhs->container() || !lhs->isIntegralScalar() ||
+        !rhs->isIntegralScalar() || isUnsignedIntegralType(lhs->dtype()) ||
+        isUnsignedIntegralType(rhs->dtype())) {
+      return false;
+    }
+    const auto dtype = prove::resolveIndexDtype(lhs->dtype(), lhs->container());
+    if (dtype != prove::resolveIndexDtype(rhs->dtype(), rhs->container())) {
+      return false;
+    }
+    const auto fits = [&](Val* value) {
+      if (!value->isConst() || dtype == DataType::Int) {
+        return true;
+      }
+      // Unresolved Index can lower to 32 bits.
+      const auto bits = dtype == DataType::Index ? 32 : dataTypeSizeBit(dtype);
+      const auto max = (int64_t{1} << (bits - 1)) - 1;
+      const auto literal = value->value().as<int64_t>();
+      return literal >= -max - 1 && literal <= max;
+    };
+    return fits(lhs) && fits(rhs);
+  }
+
+  Val* findEqualityOperand(Val* value) const {
+    const auto exact = equalities_.find(value);
+    if (exact != equalities_.end()) {
+      return value;
+    }
+    for (const auto& set : equalities_.disjointSets()) {
+      for (auto* member : *set) {
+        if (!compatibleEqualityOperands(value, member)) {
+          continue;
+        }
+        if (member->sameAs(value)) {
+          return member;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  void assumeEquality(Val* lhs, Val* rhs, bool explicit_fact) {
+    if (!compatibleEqualityOperands(lhs, rhs)) {
+      return;
+    }
+    const auto dtype = prove::resolveIndexDtype(lhs->dtype(), lhs->container());
+    if ((lhs->container()->isA<kir::Kernel>() || dtype == DataType::Index) &&
+        (!prove::emitsSignedInteger(lhs, dtype) ||
+         !prove::emitsSignedInteger(rhs, dtype))) {
+      return;
+    }
+    if (prove::dependsOnNarrowedInput(lhs) ||
+        prove::dependsOnNarrowedInput(rhs)) {
+      // Equal logical inputs narrow identically. Keep this class for
+      // logical facts: equality of the packed values alone is insufficient.
+      if (explicit_fact ||
+          !((prove::isNarrowedInput(lhs) &&
+             (prove::isNarrowedInput(rhs) || rhs->isConstInt())) ||
+            (prove::isNarrowedInput(rhs) && lhs->isConstInt()))) {
+        return;
+      }
+    }
+    const auto record = [&](Val* value) {
+      if (auto* member = findEqualityOperand(value)) {
+        return member;
+      }
+      return value;
+    };
+    auto* left_member = record(lhs);
+    auto* right_member = record(rhs);
+    equalities_.mapEntries(left_member, right_member);
+  }
+
+  void assumeAll(std::vector<Val*> assumptions, bool explicit_fact) {
+    // Decompose a && b into the two assumptions.
+    while (!assumptions.empty()) {
+      auto* value = assumptions.back();
+      assumptions.pop_back();
+      auto* binary = dynamic_cast<BinaryOp*>(value->definition());
+      if (binary != nullptr &&
+          binary->getBinaryOpType() == BinaryOpType::LogicalAnd) {
+        assumptions.push_back(binary->lhs());
+        assumptions.push_back(binary->rhs());
+      } else {
+        assume(value, explicit_fact);
+      }
+    }
+  }
+
+  void assume(Val* a, bool explicit_fact) {
     auto def = a->definition();
     if (auto bop = dynamic_cast<BinaryOp*>(def)) {
       switch (bop->getBinaryOpType()) {
+        case BinaryOpType::Eq:
+          if (a->isABool()) {
+            assumeEquality(bop->lhs(), bop->rhs(), explicit_fact);
+          }
+          break;
         case BinaryOpType::LT:
           less_than_.emplace_back(
               assoc_comm::flatten(bop->lhs()), assoc_comm::flatten(bop->rhs()));
@@ -299,6 +445,11 @@ class Context {
   std::unordered_set<Val*> unrolled_loop_index_;
   std::vector<std::pair<Val*, Val*>> less_than_;
   std::vector<std::pair<Val*, Val*>> less_equal_;
+  DisjointSets<Val*> equalities_;
+  std::unordered_map<const VectorOfUniqueEntries<Val*>*, Val*>
+      equality_literals_;
+  mutable std::unordered_map<Val*, const VectorOfUniqueEntries<Val*>*>
+      equality_lookup_;
 };
 
 namespace {
@@ -1733,6 +1884,126 @@ bool lessEqual(Val* x, Val* y, const Context& context) {
 
 #undef CACHE_AND_RETURN_LE
 
+DataType resolveIndexDtype(DataType dtype, const Fusion* fusion) {
+  if (dtype == DataType::Index && fusion->isA<kir::Kernel>()) {
+    return fusion->as<kir::Kernel>()->indexType();
+  }
+  return dtype;
+}
+
+bool isNarrowedInput(Val* value) {
+  return value->container()->isA<kir::Kernel>() &&
+      resolveIndexDtype(value->dtype(), value->container()) ==
+      DataType::Int32 &&
+      (value->isFusionInput() || ir_utils::isTensorSize(value) ||
+       ir_utils::isTensorStride(value));
+}
+
+bool isNarrowingCast(Val* value) {
+  const auto* cast = dynamic_cast<const UnaryOp*>(value->definition());
+  if (cast == nullptr || cast->getUnaryOpType() != UnaryOpType::Cast ||
+      !cast->in()->isIntegralScalar()) {
+    return false;
+  }
+  const auto from = resolveIndexDtype(cast->in()->dtype(), value->container());
+  const auto to = resolveIndexDtype(value->dtype(), value->container());
+  return isIntegralType(to) &&
+      (isUnsignedIntegralType(from) != isUnsignedIntegralType(to) ||
+       dataTypeSizeBit(from) > dataTypeSizeBit(to));
+}
+
+bool isImplicitlyNarrowed(Val* value) {
+  if (resolveIndexDtype(value->dtype(), value->container()) !=
+      DataType::Int32) {
+    return false;
+  }
+  const auto* definition = value->definition();
+  return definition != nullptr && definition->isOneOf<BinaryOp, FOp>() &&
+      std::ranges::any_of(definition->inputs(), [&](Val* operand) {
+           const auto dtype =
+               resolveIndexDtype(operand->dtype(), operand->container());
+           return isIntegralType(dtype) &&
+               (dataTypeSizeBit(dtype) > 32 ||
+                (isUnsignedIntegralType(dtype) &&
+                 dataTypeSizeBit(dtype) == 32) ||
+                (dtype == DataType::Int32 && operand->isConst() &&
+                 !emitsSignedInteger(operand, dtype)));
+         });
+}
+
+bool dependsOnNarrowedInput(Val* value) {
+  if (!value->container()->isA<kir::Kernel>() || !value->isScalar()) {
+    return false;
+  }
+  if (isNarrowedInput(value) || isNarrowingCast(value) ||
+      isImplicitlyNarrowed(value)) {
+    return true;
+  }
+  const auto* definition = value->definition();
+  return definition != nullptr &&
+      std::ranges::any_of(definition->inputs(), dependsOnNarrowedInput);
+}
+
+// Check which scalar expressions codegen emits in a given signed width.
+// An inline operation can promote its operands independently of the Val dtype.
+bool emitsSignedInteger(Val* value, DataType expected) {
+  const auto dtype = resolveIndexDtype(value->dtype(), value->container());
+  if (dtype != expected) {
+    return false;
+  }
+  if (const auto* named = dynamic_cast<NamedScalar*>(value)) {
+    if (!value->container()->isA<kir::Kernel>()) {
+      return false;
+    }
+    // Codegen casts CUDA indices and dimensions to the kernel's index type.
+    // The runtime declares the magic zero variable as int in either mode.
+    if (isMagicZero(value)) {
+      return expected == DataType::Int32;
+    }
+    return expected == value->kernel()->indexType() &&
+        (named->getParallelIndex().has_value() ||
+         named->getParallelDim().has_value());
+  }
+  if (value->isConst()) {
+    const auto literal = value->value().as<int64_t>();
+    // An integer literal's token must fit before the unary minus is applied.
+    const auto max = dtype == DataType::Index || dtype == DataType::Int32
+        ? std::numeric_limits<int32_t>::max()
+        : std::numeric_limits<int64_t>::max();
+    return literal >= -max && literal <= max;
+  }
+  auto* definition = value->definition();
+  if (definition == nullptr || ir_utils::isTensorSize(value) ||
+      ir_utils::isTensorStride(value)) {
+    return true;
+  }
+  if (auto* unary = dynamic_cast<UnaryOp*>(definition)) {
+    return unary->getUnaryOpType() == UnaryOpType::Cast ||
+        (unary->getUnaryOpType() == UnaryOpType::Neg &&
+         emitsSignedInteger(unary->in(), expected));
+  }
+  if (auto* flattened = dynamic_cast<FOp*>(definition)) {
+    const auto op = flattened->getOpType();
+    if (op == BinaryOpType::Add || op == BinaryOpType::Mul ||
+        op == BinaryOpType::Min || op == BinaryOpType::Max) {
+      return std::ranges::all_of(flattened->inputs(), [&](Val* input) {
+        return emitsSignedInteger(input, expected);
+      });
+    }
+  }
+  if (auto* binary = dynamic_cast<BinaryOp*>(definition)) {
+    const auto op = binary->getBinaryOpType();
+    if (op == BinaryOpType::Add || op == BinaryOpType::Sub ||
+        op == BinaryOpType::Mul || op == BinaryOpType::Div ||
+        op == BinaryOpType::Mod || op == BinaryOpType::CeilDiv ||
+        op == BinaryOpType::Min || op == BinaryOpType::Max) {
+      return emitsSignedInteger(binary->lhs(), expected) &&
+          emitsSignedInteger(binary->rhs(), expected);
+    }
+  }
+  return false;
+}
+
 } // namespace prove
 
 namespace {
@@ -2054,19 +2325,24 @@ Val* eliminateTrivialPredicate(Val* value, const Context& context) {
   auto lhs = bop->lhs();
   auto rhs = bop->rhs();
   if (op == BinaryOpType::Eq) {
-    if (lhs->sameAs(rhs)) {
+    if (context.areEqual(lhs, rhs)) {
       return value->fusion()->trueVal();
     } else if (
-        (lhs->isZero() && prove::isNonZero(rhs, context)) ||
-        (rhs->isZero() && prove::isNonZero(lhs, context))) {
+        (lhs->isZero() &&
+         prove::isNonZero(context.equalConstant(rhs), context)) ||
+        (rhs->isZero() &&
+         prove::isNonZero(context.equalConstant(lhs), context))) {
       return value->fusion()->falseVal();
     }
   } else if (op == BinaryOpType::NE) {
-    if ((lhs->isZero() && prove::isNonZero(rhs, context)) ||
-        (rhs->isZero() && prove::isNonZero(lhs, context))) {
-      return value->fusion()->trueVal();
-    } else if (lhs->sameAs(rhs)) {
+    if (context.areEqual(lhs, rhs)) {
       return value->fusion()->falseVal();
+    } else if (
+        (lhs->isZero() &&
+         prove::isNonZero(context.equalConstant(rhs), context)) ||
+        (rhs->isZero() &&
+         prove::isNonZero(context.equalConstant(lhs), context))) {
+      return value->fusion()->trueVal();
     }
   } else if (op == BinaryOpType::GE) {
     if (prove::greaterEqual(lhs, rhs, context)) {

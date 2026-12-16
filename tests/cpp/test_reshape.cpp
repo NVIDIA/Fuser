@@ -24,6 +24,7 @@
 #include "disjoint_set.h"
 #include "exceptions.h"
 #include "expr_evaluator.h"
+#include "expr_simplifier.h"
 #include "fusion.h"
 #include "fusion_segmenter.h"
 #include "ir/all_nodes.h"
@@ -1233,6 +1234,41 @@ TEST_F(ReshapeTest, ReshapeVectorize) {
 }
 
 // Exercise the fact recorder directly before it is wired into compilation.
+TEST_F(ReshapeTest, LoweringAliasesExactlyMappedInputSizes) {
+  EnableOptionsGuard enable_options;
+  EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);
+  Fusion fusion;
+  FusionGuard guard(&fusion);
+  auto* first = makeContigTensor(1);
+  auto* second = makeContigTensor(1);
+  fusion.addInput(first);
+  fusion.addInput(second);
+  fusion.addOutput(add(first, second));
+
+  const auto check = [&](PrimDataType index_type) {
+    GpuLower lower(&fusion, {.index_type = index_type});
+    auto* kernel = lower.run();
+    FusionGuard kernel_guard(kernel);
+    const auto raw_size = [&](size_t input) {
+      auto* tv = kernel->inputs().at(input)->as<TensorView>();
+      return IrBuilder::getItemExpr(
+          IrBuilder::getAttrExpr(IrBuilder::metadataExpr(tv), "logical_size"),
+          PolymorphicValue(0L));
+    };
+    auto* equality = IrBuilder::eqExpr(raw_size(1), raw_size(0));
+    EXPECT_TRUE(std::ranges::any_of(
+        kernel->axioms(), [&](Val* axiom) { return axiom->sameAs(equality); }));
+    EXPECT_TRUE(simplifyExpr(equality)->isTrue());
+  };
+
+  check(PrimDataType::Int);
+  check(PrimDataType::Int32);
+
+  EnableOptionsGuard::getCurOptions().set(EnableOption::HostIrJit);
+  check(PrimDataType::Int);
+  check(PrimDataType::Int32);
+}
+
 TEST_F(ReshapeTest, LogicalShapeAssumptions) {
   EnableOptionsGuard enable_options;
   EnableOptionsGuard::getCurOptions().unset(EnableOption::HostIrJit);

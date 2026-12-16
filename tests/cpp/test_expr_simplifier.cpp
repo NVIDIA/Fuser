@@ -1115,6 +1115,34 @@ TEST_F(ExprSimplifierTest, MinMax) {
                   ->sameAs("ceilDiv( T0.logical_size[0] , 128 ) * 4"_));
 }
 
+TEST_F(ExprSimplifierTest, ScalarEqualityAssumptions) {
+  auto* x = IrBuilder::create<NamedScalar>("equality_x", DataType::Int);
+  auto* x_copy = IrBuilder::create<NamedScalar>("equality_x", DataType::Int);
+  auto* y = IrBuilder::create<Val>(DataType::Int);
+  auto* z = IrBuilder::create<Val>(DataType::Int);
+  auto* seven = IrBuilder::create<Val>(7L);
+  ASSERT_NE(x, x_copy);
+  ASSERT_TRUE(x->sameAs(x_copy));
+
+  const std::vector<Val*> assumptions = {
+      IrBuilder::logicalAndExpr(
+          IrBuilder::eqExpr(x, y), IrBuilder::eqExpr(y, z)),
+      IrBuilder::eqExpr(z, seven)};
+  EXPECT_TRUE(
+      simplifyExpr(IrBuilder::eqExpr(x_copy, z), {}, assumptions)->isTrue());
+  EXPECT_TRUE(
+      simplifyExpr(IrBuilder::neExpr(x_copy, z), {}, assumptions)->isFalse());
+}
+
+TEST_F(ExprSimplifierTest, ScalarEqualityRejectsIncompatibleDomains) {
+  auto* index = IrBuilder::create<Val>(DataType::Int32);
+  for (const auto& dtype : {DataType::Int, DataType::Double}) {
+    auto* other = IrBuilder::create<Val>(dtype);
+    auto* equality = IrBuilder::eqExpr(index, other);
+    EXPECT_TRUE(simplifyExpr(equality, {}, {equality})->sameAs(equality));
+  }
+}
+
 TEST_F(ExprSimplifierTest, PredicateDivToMul) {
   auto simplified =
       simplifyExpr("i1 / T0.logical_size[0] < i2"_, {}, {"i1 >= 0"_});
